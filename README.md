@@ -17,7 +17,7 @@
 - 🆓 **零成本、零授权**：Camoufox 完全开源免费，无需 license key、无并发限制，比 CloakBrowser 省掉领 key 的步骤。
 - 🎯 **精准 UI 定位与弹窗处理**：自动适配 Filament / Laravel 框架的后台页面，精确定位 `#renew-modal` 模态框并自动点击提交。
 - ⚠️ **动态警示信息捕抓**：自动捕获并提取未到续期时间时的提示信息（例如：`You can't renew your server yet...`）。
-- 📊 **结构化数据提取**：自动读取并解析 `Service information` 卡片内容（包括 **Renew period**、**Expiry**、**Auto renew**、**Price**）。
+- 📊 **全卡片结构化提取**：自动遍历详情页**所有卡片**并逐张解析（`Server details` + `Service information` + 其它），不再遗漏 Server details；按键值智能排序，纯按钮操作区自动跳过。
 - 🎨 **视觉化调试与录屏**：
   - 支持 Canvas 最顶层红色波纹点击高亮特效，便于精准跟踪模拟点击轨迹。
   - 自动生成 WebM 操作录像与关键节点截图（以 GitHub Actions Artifacts 形式保存）。
@@ -153,6 +153,24 @@ python renew-auto.py --check-ffmpeg
 
 ---
 
+## 🧩 卡片抓取说明
+
+详情页是 Bootstrap 卡片布局，更新后的抓取逻辑会：
+
+1. **遍历所有 `.card`**（自动跳过嵌套卡片，避免内容重复）；
+2. 依次尝试三种取值方式，任一命中即可：
+   - `dl / dt / dd` 语义结构
+   - `.row > .col-6` 这类两列布局（label 左、value 右，精确配对，不会错位）
+   - 按行切分的兜底解析（兼容 `Label` 换行 `Value` 和 `Label: Value` 两种排版）
+3. **自动剥离标题行**，避免标题混入键值对导致整张卡片错位；
+4. 跳过只有按钮的操作区（`Actions` / `Start` / `Restart` 等）；
+5. 按 `Expiry` → `Renew period` → `Auto renew` → `Price` → `Name` → `IP` … 的重要度排序输出。
+
+> 若页面结构变化导致 JS 提取失败，会自动退回 Playwright 定位器方式，
+> 并对每张卡片独立容错，单张卡片异常不会影响其它卡片。
+
+---
+
 ## 📬 推送示例（企业微信）
 
 工作流运行完成后，企业微信机器人将收到如下格式的消息通知：
@@ -165,9 +183,17 @@ python renew-auto.py --check-ffmpeg
 ⚠️ 提示信息：
 You can't renew your server yet. You will be able to as of 11 October (in 2 day(s)).
 ━━━━━━━━━━━━━━━━━━━━
-🖥️ 【Service Information 详细信息】
-• Renew period: Every 4 days
+【Server details】
+• Name: my-discord-bot
+• Identifier: 9f8e7d6c
+• IP Address: 203.0.113.42
+• Port: 25565
+• Node: de-1
+• Status: Running
+━━━━━━━━━━━━━━━━━━━━
+【Service information】
 • Expiry: 2026-10-12
+• Renew period: Every 4 days
 • Auto renew: Non
 • Price: 0 crédits
 ━━━━━━━━━━━━━━━━━━━━

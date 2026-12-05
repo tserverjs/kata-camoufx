@@ -473,96 +473,440 @@ def locate_and_click_renew(page) -> tuple[bool, str, str]:
         return False, "续期执行异常", str(e)
 
 
-# ==================== 强力异步等待与 Service Info 抓取 ====================
-def extract_service_info(page) -> dict:
-    """
-    等待异步 Ajax 内容呈现后，解析并结构化提取 Service Information 数据
-    """
-    print("📋 开始抓取 Service Information 结构化数据...")
+# ==================== 页面卡片抓取（Server details / Service information） ====================
+# 详情页是 Bootstrap 卡片布局：每张 .card 里有 .card-title + 若干 "标签 / 值" 行。
+# 之前只抓了 "Service information" 一张卡，导致 "Server details" 被整个丢掉。
+# 这里改为通用抓取：遍历所有卡片，按标题归档，逐张解析键值对。
+# 纯操作按钮文案（用于识别「只有按钮、没有键值对」的卡片）。
+# ⚠️ 绝不能把它当成配对阶段的过滤条件：像 "Status" 这种既是字段名、
+#    又在单词表里的标签一旦被跳过，整张卡片的键值对就会全部错位。
+ACTION_WORDS = {
+    "actions", "action", "start", "stop", "restart", "kill", "reboot",
+    "console", "control", "controls", "power", "delete", "remove",
+    "edit", "settings", "manage", "renew", "upgrade", "backup",
+}
 
-    # 1. 显式等待核心属性关键字加载完毕（最多等待 8 秒）
-    for key_term in ["Expiry", "Renew period", "Auto renew", "Price"]:
+
+def _parse_kv_from_lines(lines: list, title: str = "") -> dict:
+    """
+    从一段文本行里解析键值对，兼容两种常见排版：
+      1) "Label: Value"  —— 同一行，冒号分隔
+      2) "Label" / "Value" —— 标签一行、值在下一行（Katabump 卡片就是这种）
+
+    title 传入卡片标题时，会把首行重复的标题剥掉，避免整段错位。
+    纯操作按钮文案（Start/Stop/Restart 等）会被过滤。
+    """
+    # 清洗：去空白、去空行
+    clean = [x.strip() for x in lines if x and x.strip()]
+
+    # 剥掉与标题重复的首行（有时 innerText 里标题会出现两次）
+    title_norm = (title or "").strip().lower()
+    while clean and title_norm and clean[0].lower() == title_norm:
+        clean = clean[1:]
+
+    result = {}
+    i = 0
+    while i < len(clean):
+        line = clean[i]
+
+        # 形式 1：单行 "Label: Value"
+        if ":" in line:
+            label, _, value = line.partition(":")
+            label, value = label.strip(), value.strip()
+            if (
+                label and value
+                and not label.lower().startswith("http")
+                and len(label) <= 60
+            ):
+                result[label] = value
+                i += 1
+                continue
+
+        # 形式 2：标签一行，值在下一行
+        if i + 1 < len(clean):
+            nxt = clean[i + 1]
+            if (
+                ":" not in line
+                and ":" not in nxt
+                and len(line) <= 40
+                and len(nxt) <= 200
+            ):
+                result[line] = nxt
+                i += 2
+                continue
+
+        i += 1
+    return result
+
+
+def _visible_card_texts(page) -> list:
+    """
+    抓取页面上所有可见卡片，返回 [(标题, 键值dict), ...]
+
+    优先用 JS 在页面内提取（直接读 DOM，避免多列布局把 label/value 混到一行）；
+    JS 失败时退回 Playwright 定位器方式。
+    """
+    js = r"""
+() => {
+    const out = [];
+    const all = Array.from(document.querySelectorAll('.card'));
+
+    // 跳过嵌套在其它 .card 里的卡片，避免同一块内容被重复收集
+    const cards = all.filter(c => !c.parentElement || !c.parentElement.closest('.card'));
+
+    const isHidden = (el) => {
+        if (!el) return true;
+        const cs = getComputedStyle(el);
+        if (!cs) return false;
+        if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+        if (cs.opacity !== '' && parseFloat(cs.opacity) === 0) return true;
+        // 注意：不要用 offsetParent === null 判断隐藏 —— 在 <html> 直接子节点、
+        // position:fixed、以及某些合成场景下它本来就是 null，会误杀正常卡片。
+        return false;
+    };
+
+    // innerText 在部分场景（隐藏元素/SVG/Firefox 某些版本）可能拿不到，
+    // 统一兜底到 textContent，保证不会因为取不到文本而漏掉整张卡片。
+    const txt = (el) => {
+        if (!el) return '';
+        let t = '';
+        try { t = el.innerText; } catch (e) { t = ''; }
+        if (!t) t = el.textContent || '';
+        return t.trim();
+    };
+
+    cards.forEach(card => {
+        if (isHidden(card)) return;
+
+        // ---------- 标题 ----------
+        let title = '';
+        const tEl = card.querySelector('.card-title, .card-header, h1, h2, h3, h4, h5, h6');
+        if (tEl) title = txt(tEl);
+
+        const bodyEl = card.querySelector('.card-body') || card;
+
+        // ---------- 方式 A：dl/dt/dd 结构（语义最明确） ----------
+        let pairs = [];
+        const dts = Array.from(bodyEl.querySelectorAll('dt'));
+        if (dts.length) {
+            dts.forEach(dt => {
+                let dd = dt.nextElementSibling;
+                while (dd && dd.tagName.toLowerCase() !== 'dd') dd = dd.nextElementSibling;
+                const k = txt(dt);
+                const v = dd ? txt(dd) : '';
+                if (k) pairs.push([k, v]);
+            });
+        }
+
+        // ---------- 方式 B：Bootstrap 两列结构 .row > .col* 成对 ----------
+        if (!pairs.length) {
+            const rows = Array.from(bodyEl.querySelectorAll('.row'));
+            for (const row of rows) {
+                const cols = Array.from(row.children).filter(
+                    c => c.className && String(c.className).indexOf('col') !== -1
+                );
+                if (cols.length === 2) {
+                    const k = txt(cols[0]);
+                    const v = txt(cols[1]);
+                    if (k && v && k.length <= 60 && !k.includes('\n')) pairs.push([k, v]);
+                }
+            }
+        }
+
+        // ---------- 方式 C：按行切分（兜底，Katabump 卡片主要靠这个） ----------
+        const raw = txt(bodyEl);
+        if (!raw && !pairs.length) return;
+
+        let lines = raw.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+        if (title && lines.length && lines[0] === title) lines = lines.slice(1);
+
+        out.push({ title: title, pairs: pairs, lines: lines });
+    });
+
+    return out;
+}
+"""
+    try:
+        data = page.evaluate(js)
+        cards = []
+        for item in data or []:
+            title = (item.get("title") or "").strip()
+            pairs = item.get("pairs") or []
+            lines = item.get("lines") or []
+
+            kv = {}
+            for p in pairs:
+                if isinstance(p, (list, tuple)) and len(p) == 2:
+                    k, v = str(p[0]).strip(), str(p[1]).strip()
+                    if k:
+                        kv[k] = v
+
+            if not kv:
+                kv = _parse_kv_from_lines(lines, title)
+
+            if not title and not kv:
+                continue
+            if not title and lines:
+                title = lines[0]
+
+            cards.append((title, kv, lines))
+
+        if cards:
+            return cards
+        print("  ℹ️ JS 未提取到卡片（页面可能不是 .card 结构）")
+    except Exception as e:
+        print(f"  ℹ️ JS 卡片提取失败，改用定位器方式: {e}")
+
+    # ---------- 退回：Playwright 定位器（逐张卡片独立容错） ----------
+    cards = []
+    try:
+        n = page.locator(".card").count()
+    except Exception as e:
+        print(f"  ⚠️ 无法枚举 .card 元素: {e}")
+        n = 0
+
+    for idx in range(n):
         try:
-            loc = page.locator(f'*:has-text("{key_term}")').first
-            loc.wait_for(state="visible", timeout=8000)
-            print(f"  ✅ Service Info 渲染完成，捕获到核心节点: [{key_term}]")
+            card = page.locator(".card").nth(idx)
+            if not card.is_visible():
+                continue
+
+            # 标题：逐个选择器尝试，任一取到即可
+            title = ""
+            for tsel in (".card-title", ".card-header", "h5", "h4", "h3"):
+                try:
+                    tl = card.locator(tsel)
+                    if tl.count() > 0:
+                        cand = tl.first.inner_text(timeout=1500).strip()
+                        if cand:
+                            title = cand
+                            break
+                except Exception:
+                    continue
+
+            # 正文：优先 .card-body，没有就直接读整张卡
+            raw = ""
+            try:
+                body = card.locator(".card-body")
+                if body.count() > 0:
+                    raw = body.first.inner_text(timeout=3000).strip()
+            except Exception:
+                raw = ""
+            if not raw:
+                try:
+                    raw = card.inner_text(timeout=3000).strip()
+                except Exception:
+                    raw = ""
+            if not raw:
+                continue
+
+            lines = [x.strip() for x in raw.splitlines() if x.strip()]
+            kv = _parse_kv_from_lines(lines, title)
+            cards.append((title, kv, lines))
+        except Exception as e:
+            print(f"  ℹ️ 第 {idx} 张卡片解析跳过: {e}")
+            continue
+
+    return cards
+
+
+def extract_server_details(page) -> dict:
+    """
+    抓取详情页全部卡片（Server details / Service information / 其它），
+    返回 {卡片标题: {标签: 值}} 的有序字典。
+    """
+    print("📋 开始抓取详情页所有卡片信息（Server details / Service information）...")
+
+    # 等待核心关键字出现，确保 Ajax 内容渲染完毕
+    for key_term in ["Expiry", "Renew period", "Auto renew", "Price", "Server", "IP"]:
+        try:
+            page.locator(f'*:has-text("{key_term}")').first.wait_for(state="visible", timeout=6000)
+            print(f"  ✅ 页面内容已渲染，捕获到关键节点: [{key_term}]")
             break
         except Exception:
             pass
 
-    # 2. 定位包含这些信息的最精准 DOM 区域
-    raw_text = ""
-    try:
-        card_selectors = [
-            '.card:has-text("Service information")',
-            'div:has-text("Service information"):has-text("Expiry")',
-            'div:has-text("Renew period")',
-            'main'
-        ]
-        for sel in card_selectors:
-            card = page.locator(sel).last
-            if card.count() > 0 and card.is_visible():
-                t = card.inner_text().strip()
-                if "Expiry" in t or "Renew period" in t:
-                    raw_text = t
-                    print(f"  📋 获取到目标卡片文本:\n{raw_text}")
-                    break
-    except Exception as e:
-        print(f"⚠️ 卡片抓取异常: {e}")
+    cards = _visible_card_texts(page)
 
-    if not raw_text:
-        raw_text = body_text(page)
+    sections = {}
+    for title, kv, lines in cards:
+        title = (title or "").strip()
+        if not title:
+            # 无标题卡片：只有当它确实有键值对时才保留
+            if kv:
+                title = "其他信息"
+            else:
+                continue
+        # 过滤掉纯操作类卡片：
+        #   1) 完全没解析出键值对
+        #   2) 卡片标题本身就是操作区，且所有「键」都是按钮词
+        if not kv:
+            print(f"  ⏭️ 跳过无键值对卡片: [{title}]")
+            continue
+        if title.lower().strip() in ACTION_WORDS and all(
+            k.lower().strip() in ACTION_WORDS for k in kv
+        ):
+            print(f"  ⏭️ 跳过纯操作卡片: [{title}] -> {list(kv.keys())}")
+            continue
+        sections[title] = kv
+        print(f"  📄 卡片 [{title}] -> {len(kv)} 项")
+        for k, v in kv.items():
+            print(f"      • {k}: {v}")
 
-    # 3. 提取 Key-Value 对
+    if not sections:
+        print("  ⚠️ 未从卡片中解析到任何信息，回退为整页文本解析")
+        raw = body_text(page)
+        lines = [x.strip() for x in raw.splitlines() if x.strip()]
+        kv = _parse_kv_from_lines(lines)
+        if kv:
+            sections["页面信息"] = kv
+
+    print(f"📊 共解析到 {len(sections)} 张卡片: {list(sections.keys())}")
+    return sections
+
+
+def extract_service_info(page, sections: dict = None) -> dict:
+    """
+    兼容旧接口：从已抓取的 sections 中取出 Service information 的四个标准字段。
+    若未传入 sections，则自行抓取（保持向后兼容）。
+    """
+    if sections is None:
+        sections = extract_server_details(page)
+
     info = {
         "Renew period": "未知",
         "Expiry": "未知",
         "Auto renew": "未知",
-        "Price": "未知"
+        "Price": "未知",
     }
 
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    # 在 Service information 卡片里找；找不到就全局找
+    target = {}
+    for title, kv in sections.items():
+        if "service" in title.lower():
+            target.update(kv)
+    if not target:
+        for kv in sections.values():
+            target.update(kv)
 
-    for i, line in enumerate(lines):
-        for field in info.keys():
-            if field.lower() in line.lower():
-                if ":" in line:
-                    parts = line.split(":", 1)
-                    if len(parts) > 1 and parts[1].strip():
-                        info[field] = parts[1].strip()
-                elif i + 1 < len(lines):
-                    next_line = lines[i+1]
-                    if not any(k.lower() in next_line.lower() for k in info.keys()):
-                        info[field] = next_line
+    # 大小写/近似匹配
+    lower_map = {k.lower(): (k, v) for k, v in target.items()}
+    for field in info:
+        if field.lower() in lower_map:
+            info[field] = lower_map[field.lower()][1]
+            continue
+        for lk, (orig_k, v) in lower_map.items():
+            if field.lower() in lk:
+                info[field] = v
+                break
 
-    print(f"📊 结构化提取结果: {info}")
+    # 展开在其它卡片里的情况（例如 Expiry 出现在 Server details）
+    for field in list(info):
+        if info[field] != "未知":
+            continue
+        for kv in sections.values():
+            for k, v in kv.items():
+                if field.lower() in k.lower():
+                    info[field] = v
+                    break
+            if info[field] != "未知":
+                break
+
+    print(f"📊 Service Information 提取结果: {info}")
     return info
 
 
-def format_wechat_msg(notice_msg: str, renew_status: str, service_data: dict, beijing_time_str: str) -> str:
-    """组合警示文本与服务器属性，生成完整格式的企业微信推送"""
+# 卡片标题的展示顺序与中文别名（不认识的卡片原样输出在最后）
+SECTION_ORDER = [
+    ("server details", "🖥️ Server details"),
+    ("service information", "📦 Service information"),
+]
+SECTION_ALIAS = {
+    "server details": "Server details",
+    "service information": "Service information",
+}
+# 这些字段优先展示，其余按原顺序追加
+PRIORITY_KEYS = [
+    "expiry", "renew period", "auto renew", "price",
+    "server name", "name", "identifier", "id",
+    "ip", "ip address", "address", "port", "node", "location",
+    "status", "state", "plan", "type", "memory", "ram", "cpu", "disk", "storage",
+    "created", "created at", "os", "operating system",
+]
+
+
+def _ordered_items(kv: dict) -> list:
+    """按重要程度排序键值对，未列出的保持原顺序追加在后面"""
+    items = list(kv.items())
+    used = set()
+
+    ordered = []
+    for want in PRIORITY_KEYS:
+        for k, v in items:
+            if k in used:
+                continue
+            if k.strip().lower() == want:
+                ordered.append((k, v))
+                used.add(k)
+    for k, v in items:
+        if k not in used:
+            ordered.append((k, v))
+    return ordered
+
+
+def format_wechat_msg(notice_msg: str, renew_status: str, sections: dict, beijing_time_str: str) -> str:
+    """
+    组合警示文本与服务器全部卡片信息，生成完整格式的企业微信推送。
+
+    sections: {卡片标题: {标签: 值}}，由 extract_server_details() 返回。
+    兼容旧调用：若传入的是扁平 dict（字母段直接映射到值），自动包装成单卡片。
+    """
+    # 兼容旧的扁平 dict 入参
+    if sections and all(not isinstance(v, dict) for v in sections.values()):
+        sections = {"Service information": sections}
+    sections = sections or {}
+
     msg_lines = [
         "━━━━━━━━━━━━━━━━━━━━",
         "🤖 Katabump 服务器自动续期通知",
-        f"📊 续期操作结果：{renew_status}"
+        f"📊 续期操作结果：{renew_status}",
     ]
 
     # 如果存在警告/提示信息（如：未到续期时间），显示在醒目位置
     if notice_msg:
         msg_lines.extend([
             "━━━━━━━━━━━━━━━━━━━━",
-            f"⚠️ 提示信息：\n{notice_msg}"
+            f"⚠️ 提示信息：\n{notice_msg}",
         ])
+
+    # 按预设顺序输出已识别卡片，再接其它卡片
+    emitted = set()
+
+    def _emit(title_key: str, display: str, kv: dict):
+        msg_lines.append("━━━━━━━━━━━━━━━━━━━━")
+        msg_lines.append(f"【{display}】")
+        for k, v in _ordered_items(kv):
+            v_clean = " ".join(str(v).split())
+            msg_lines.append(f"• {k}: {v_clean}")
+        emitted.add(title_key)
+
+    for key, display in SECTION_ORDER:
+        for real_title, kv in sections.items():
+            if real_title in emitted:
+                continue
+            if key in real_title.lower():
+                _emit(real_title, SECTION_ALIAS.get(key, display.split(" ", 1)[-1]), kv)
+                break
+
+    # 其余未识别卡片
+    for real_title, kv in sections.items():
+        if real_title in emitted or not kv:
+            continue
+        _emit(real_title, real_title, kv)
 
     msg_lines.extend([
         "━━━━━━━━━━━━━━━━━━━━",
-        "🖥️ 【Service Information 详细信息】",
-        f"• Renew period: {service_data.get('Renew period', '未知')}",
-        f"• Expiry: {service_data.get('Expiry', '未知')}",
-        f"• Auto renew: {service_data.get('Auto renew', '未知')}",
-        f"• Price: {service_data.get('Price', '未知')}",
-        "━━━━━━━━━━━━━━━━━━━━",
-        f"⏰ 执行时间（北京时间）：{beijing_time_str}"
+        f"⏰ 执行时间（北京时间）：{beijing_time_str}",
     ])
 
     return "\n".join(msg_lines)
@@ -715,10 +1059,11 @@ def main():
                 page.wait_for_timeout(3000)
                 shot(page, "06_after_renew_result")
 
-            # ---------------- 4. 抓取 Service Info 并合并发送通知 ----------------
-            service_data = extract_service_info(page)
+            # ---------------- 4. 抓取全部卡片（Server details + Service information） ----------------
+            sections = extract_server_details(page)
+            service_data = extract_service_info(page, sections)  # 兼容旧变量，供日志/后续使用
 
-            wechat_msg = format_wechat_msg(notice_msg, renew_status, service_data, beijing_now)
+            wechat_msg = format_wechat_msg(notice_msg, renew_status, sections, beijing_now)
             print("📤 即将发送合并后的完整推送文本:\n" + wechat_msg)
             send_wechat(wechat_msg)
             print("✅ 监控全流程顺利完成！")
