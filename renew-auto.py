@@ -1065,6 +1065,23 @@ def main():
 
             wechat_msg = format_wechat_msg(notice_msg, renew_status, sections, beijing_now)
             print("📤 即将发送合并后的完整推送文本:\n" + wechat_msg)
+
+            # 同时把推送原文落盘，随截图 artifact 一起上传，便于事后核对抓取结果
+            try:
+                dump_path = os.path.join(SCREENSHOT_DIR, "wechat_message.txt")
+                with open(dump_path, "w", encoding="utf-8") as f:
+                    f.write(wechat_msg)
+                print(f"📝 推送原文已保存: {dump_path}")
+                # 页面原始卡片文本（调试用，可能含较多噪声）
+                with open(os.path.join(SCREENSHOT_DIR, "cards_raw.txt"), "w", encoding="utf-8") as f:
+                    for t, kv in sections.items():
+                        f.write(f"=== {t} ===\n")
+                        for k, v in kv.items():
+                            f.write(f"{k}: {v}\n")
+                        f.write("\n")
+            except Exception as e:
+                print(f"⚠️ 保存抓取结果失败: {e}")
+
             send_wechat(wechat_msg)
             print("✅ 监控全流程顺利完成！")
 
