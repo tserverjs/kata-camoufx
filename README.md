@@ -32,6 +32,7 @@
 .
 ├── renew-auto.py               # 主 Python 自动续期脚本（Camoufox 版）
 ├── renew-auto.py.back          # 原始 CloakBrowser 版备份
+├── push-to-github.sh           # 一键创建仓库并推送（需 GITHUB_TOKEN）
 ├── .github/
 │   └── workflows/
 │       └── katabump-renew.yml   # GitHub Actions 工作流配置文件
@@ -72,6 +73,8 @@ python -m camoufox fetch
 | `PROXY_SERVER` | 否 | `socks5://127.0.0.1:40000` | SOCKS5/HTTP 代理服务地址（置空则直连） |
 | `HEADLESS` | 否 | `virtual` | 运行模式：`virtual`（推荐，自带虚拟显示）/ `true`（纯无头）/ `false`（headed） |
 | `CAMOUFOX_OS` | 否 | `windows` | 伪装的 OS 指纹：`windows` / `macos` / `linux`（windows 的 Turnstile 通过率最高） |
+| `ENABLE_VIDEO` | 否 | `true` | 是否录屏；设为 `false` 可彻底关闭（无 ffmpeg 时脚本也会自动关闭） |
+| `WATCHDOG_SECONDS` | 否 | `900` | 硬超时（秒）；超过后强制中止浏览器并推送企微告警，避免无限卡死 |
 
 ### 3. 运行脚本
 
@@ -114,6 +117,39 @@ python renew-auto.py
     python renew-auto.py
   并设置 HEADLESS=virtual、CAMOUFOX_OS=windows
 ```
+
+---
+
+## 🩺 故障排查
+
+### 录屏报 `Executable doesn't exist at .../ffmpeg-1011/ffmpeg-linux` 并卡住
+
+**原因**：Python 脚本用的是 **pip 版** playwright，而 `npx playwright install ffmpeg`
+装的是 **npm 版** playwright 的 ffmpeg。两者绑定的 ffmpeg 版本号经常不一致
+（例如 npm 版是 `ffmpeg-1010`，pip 版要 `ffmpeg-1011`），所以 pip 版永远找不到自己的那份。
+
+更麻烦的是，这个错误发生在 `new_context(record_video_dir=...)` 阶段，由 Playwright
+的 **Node 侧**抛出，Python 收不到明确异常，表现为**整个 job 静默卡住到超时**。
+
+**修复**（已内置，无需手动操作）：
+
+1. 用**同一套** playwright 安装 ffmpeg —— 即 `python -m playwright install ffmpeg`，
+   而不是 `npx playwright install ffmpeg`。
+2. 脚本启动前会做 ffmpeg 预检（`ensure_playwright_ffmpeg`），缺失时尝试自动安装。
+3. 即使预检通过但 `new_context` 仍然失败，`create_context` 会自动**重试一次并关闭录屏**，
+   续期主流程与截图完全不受影响。
+4. 新增看门狗（`WATCHDOG_SECONDS`，默认 900s）硬超时，超时即中止并推送企微告警，
+   彻底杜绝"卡住几分钟没输出"。
+
+**自检命令**（CI 里装完依赖会自动执行）：
+
+```bash
+python renew-auto.py --check-ffmpeg
+```
+
+输出会打印 pip 版 playwright 期望的 ffmpeg 版本号、绝对路径、以及实际扫描到的文件，
+一眼就能定位版本是否对得上。若确实装不上（网络/权限问题），脚本会自动降级为**只截图模式**，
+并给出 `::warning`，不会让整个工作流失败。
 
 ---
 

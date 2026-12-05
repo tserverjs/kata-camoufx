@@ -22,20 +22,41 @@ jobs:
         with:
           python-version: '3.12'   # Camoufox 0.5.10+ 要求 Python 3.11+
 
-      - name: 📦 安装系统依赖（中文字体 + Firefox 运行库 + ffmpeg）
+      - name: 📦 安装系统依赖（中文字体）
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-wqy-zenhei fonts-wqy-microhei ffmpeg
-          # Camoufox 基于 Firefox，需要 Firefox 运行库（playwright install-deps 一次性装全）
-          npx playwright install-deps firefox
+          sudo apt-get install -y fonts-wqy-zenhei fonts-wqy-microhei
+          # 说明：Firefox 运行库由下一步的 `python -m playwright install-deps firefox` 安装
+          #      录屏 ffmpeg 也由 pip 版 playwright 安装，全程不再使用 npm/npx 版 playwright
 
-      - name: 📦 安装 Python 依赖 + 预下载 Camoufox 二进制
+      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoufox
         run: |
           pip install --upgrade pip
           # Camoufox 0.5.10 仍为 pre-release，需 --pre 拉最新版
           pip install --pre "camoufox[geoip]" requests
           # 下载配套的隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型
           python -m camoufox fetch
+
+          # Camoufox 基于 Firefox，装齐 Firefox 所需系统运行库。
+          # runner 上 playwright 以非 root 运行，install-deps 需要 sudo；
+          # 用 sudo 包一层（-E 保留 PATH，确保能找到当前 venv 的 python/playwright）。
+          sudo -E "$(which python)" -m playwright install-deps firefox \
+            || echo "::warning title=Firefox 运行库::install-deps 失败，继续尝试运行（多数库在 ubuntu-latest 上已预装）"
+
+      - name: 🎬 安装 Playwright 录屏 ffmpeg（必须与 pip 版 playwright 版本匹配）
+        run: |
+          # ⚠️ 血泪教训：之前用 `npx playwright install ffmpeg` 装的是 **npm 版** playwright
+          #    对应的 ffmpeg 版本目录，而脚本跑的是 **pip 版** playwright，它只认自己绑定的
+          #    版本号，于是启动时报：
+          #        Executable doesn't exist at .../ffmpeg-1011/ffmpeg-linux
+          #    而且这个错误发生在 new_context(record_video_dir=...) 阶段，由 Node 侧抛错，
+          #    Python 侧收不到，整个 job 就卡住直到超时。
+          #    正确做法：始终用 `python -m playwright` 安装，版本自然对齐。
+          python -m playwright install ffmpeg
+
+          # 打印校验信息，出问题一眼能看到实际路径（不再靠猜）。
+          # 注意：脚本内部已实现「ffmpeg 不可用则自动关闭录屏」，所以这里只警告不让 job 失败。
+          python renew-auto.py --check-ffmpeg || echo "::warning title=录屏不可用::未找到 Playwright ffmpeg，本次不生成操作视频（截图与续期流程不受影响）"
 
       - name: 🌐 启动 GOST 代理隧道（支持失败自动降级直连）
         id: proxy_setup
@@ -81,9 +102,14 @@ jobs:
           # Camoufox 完全免费，无需 license key
           HEADLESS: "virtual"    # Camoufox 自带虚拟显示，无需 xvfb；最不易被识别
           CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹，Turnstile 通过率最高
+          # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
+          ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
+          # 硬超时保护：超时自动中止并推送企微告警，避免像之前那样无限卡死
+          WATCHDOG_SECONDS: "900"
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
+          echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
           python renew-auto.py
 
       - name: 📷 上传调试截图
@@ -92,6 +118,7 @@ jobs:
         with:
           name: katabump-screenshots-${{ github.run_id }}
           path: "screenshots/*.png"
+          if-no-files-found: ignore
           retention-days: 5
 
       - name: 🎬 上传操作录屏
@@ -100,4 +127,5 @@ jobs:
         with:
           name: katabump-video-${{ github.run_id }}
           path: "videos/*.webm"
+          if-no-files-found: ignore   # 录屏降级关闭时不报错
           retention-days: 7

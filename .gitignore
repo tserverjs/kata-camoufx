@@ -1,0 +1,9 @@
+._*
+.DS_Store
+__pycache__/
+*.pyc
+screenshots/
+videos/
+gost.log
+gost_*.tar.gz
+gost

@@ -14,8 +14,12 @@ Katabump 自动登录与服务器续期监控脚本（动态 Alert 捕获与北�
 - 执行时间统一转换为北京时间 (UTC+8)
 """
 import os
-import time
+import sys
 import glob
+import signal
+import subprocess
+import threading
+import time
 from datetime import datetime, timezone, timedelta
 
 import requests
@@ -44,6 +48,160 @@ SCREENSHOT_DIR = "./screenshots"
 
 os.makedirs(VIDEO_DIR, exist_ok=True)
 os.makedirs(SCREENSHOT_DIR, exist_ok=True)
+
+# 录屏总开关：ffmpeg 不可用时会自动置 False（避免 Playwright 建 page 时直接崩溃）
+ENABLE_VIDEO = os.getenv("ENABLE_VIDEO", "true").lower() not in ("0", "false", "no")
+
+
+# ==================== Playwright 录屏 ffmpeg 预检 ====================
+def _playwright_ffmpeg_revision() -> str:
+    """从 pip 版 playwright 自带的 browsers.json 读出它绑定的 ffmpeg 版本号"""
+    try:
+        import json
+        import playwright as _pw
+        browsers_json = os.path.join(
+            os.path.dirname(os.path.abspath(_pw.__file__)), "driver", "package", "browsers.json"
+        )
+        with open(browsers_json, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for item in data.get("browsers", []):
+            if item.get("name") == "ffmpeg":
+                return str(item.get("revision", ""))
+    except Exception as e:
+        print(f"  ℹ️ 无法读取 playwright ffmpeg 版本号: {e}")
+    return ""
+
+
+def _ffmpeg_exe_name() -> str:
+    if sys.platform.startswith("win"):
+        return "ffmpeg-win64.exe"
+    if sys.platform == "darwin":
+        return "ffmpeg-mac"
+    return "ffmpeg-linux"
+
+
+def _browsers_base() -> str:
+    """Playwright 浏览器缓存根目录"""
+    if os.getenv("PLAYWRIGHT_BROWSERS_PATH"):
+        return os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+    return os.path.join(
+        os.path.expanduser("~"),
+        "Library/Caches/ms-playwright" if sys.platform == "darwin" else ".cache/ms-playwright",
+    )
+
+
+def _ffmpeg_expected_path() -> str:
+    """pip 版 playwright 实际会去找的那个 ffmpeg 绝对路径"""
+    rev = _playwright_ffmpeg_revision()
+    if not rev:
+        return ""
+    return os.path.join(_browsers_base(), f"ffmpeg-{rev}", _ffmpeg_exe_name())
+
+
+def _ffmpeg_any_installed() -> str:
+    """兜底：扫描所有 ffmpeg-* 目录，返回第一个可执行文件（版本号读不到时用）"""
+    exe = _ffmpeg_exe_name()
+    for d in sorted(glob.glob(os.path.join(_browsers_base(), "ffmpeg-*"))):
+        cand = os.path.join(d, exe)
+        if os.path.isfile(cand):
+            return cand
+    return ""
+
+
+def ensure_playwright_ffmpeg() -> bool:
+    """
+    确保 pip 版 playwright 能拿到它自己那份 ffmpeg，返回是否可用。
+
+    ⚠️ 踩坑点：`npx playwright install ffmpeg` 装的是 **npm 版** playwright 的
+    ffmpeg 版本目录（例如 ffmpeg-1010/），而本脚本用的是 **pip 版** playwright，
+    只认自己绑定的目录（例如 ffmpeg-1011/）。两者版本号经常对不上，于是报
+    `Executable doesn't exist at .../ffmpeg-1011/ffmpeg-linux`。
+
+    正确做法：用 `python -m playwright install ffmpeg`（与脚本同一套 playwright）。
+    若仍不可用则直接关闭录屏，绝不因此让主流程崩溃。
+    """
+    if not ENABLE_VIDEO:
+        print("ℹ️ ENABLE_VIDEO=false，已跳过录屏")
+        return False
+
+    expected = _ffmpeg_expected_path()
+    if expected and os.path.isfile(expected):
+        print(f"🎬 录屏 ffmpeg 已就绪: {expected}")
+        return True
+
+    print("🎬 未检测到 Playwright ffmpeg，尝试用 pip 版 playwright 安装...")
+    if expected:
+        print(f"   期望路径: {expected}")
+    try:
+        r = subprocess.run(
+            [sys.executable, "-m", "playwright", "install", "ffmpeg"],
+            capture_output=True, text=True, timeout=300,
+        )
+        if r.returncode != 0:
+            tail = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()[-3:]
+            print(f"   ⚠️ 安装返回码 {r.returncode}: {' | '.join(tail)}")
+    except Exception as e:
+        print(f"   ⚠️ 安装 ffmpeg 失败: {e}")
+
+    expected = _ffmpeg_expected_path()
+    if expected and os.path.isfile(expected):
+        print(f"🎬 ffmpeg 安装成功: {expected}")
+        return True
+
+    # 最后兜底：版本号读取失败时，按目录扫描
+    found = _ffmpeg_any_installed()
+    if found:
+        print(f"🎬 检测到可用 ffmpeg: {found}")
+        return True
+
+    print("⚠️ 仍不可用，自动关闭录屏（续期主流程照常运行）")
+    return False
+
+
+def _kill_stuck_browser() -> None:
+    """
+    兜底清理残留浏览器进程。
+
+    注意：不能用 `pkill -f camoufox` —— 本脚本命令行里也含 "camoufox"（例如
+    `python renew-auto.py` 在 camoufox 目录下运行时），会把自己/父进程一起杀掉。
+    这里改为按 Firefox 可执行文件名精确匹配（-x 全名匹配，不看命令行）。
+    """
+    if sys.platform.startswith("win"):
+        return
+    for name in ("camoufox", "firefox", "firefox-bin"):
+        try:
+            subprocess.run(
+                ["pkill", "-x", name], capture_output=True, timeout=10, check=False
+            )
+        except Exception:
+            pass
+
+
+def create_context(browser, base_kwargs: dict, video_ok: bool):
+    """
+    创建浏览上下文；录屏失败时自动重试一次（关闭录屏）。
+
+    这是最后一道保险：即便 ffmpeg 预检通过，也可能因为版本不匹配 / 权限问题
+    在 new_context 阶段抛 `Executable doesn't exist`。该错误由 Playwright 的
+    Node 侧抛出，必须捕获后立刻降级，否则会像之前那样卡住直到 job 超时。
+    """
+    if not video_ok:
+        print("ℹ️ 录屏已关闭（无可用 ffmpeg），截图照常生成")
+        return browser.new_context(**base_kwargs), False
+
+    kwargs = dict(base_kwargs)
+    kwargs["record_video_dir"] = VIDEO_DIR
+    kwargs["record_video_size"] = {"width": 1280, "height": 720}
+    print("🎬 已启用操作录屏")
+    try:
+        return browser.new_context(**kwargs), True
+    except Exception as e:
+        msg = str(e)
+        print(f"⚠️ 启用录屏失败，自动降级为只截图模式：{msg.splitlines()[0] if msg else e}")
+        if "ffmpeg" in msg.lower() or "executable" in msg.lower():
+            print("   ↳ 原因：Playwright 找不到它自己的 ffmpeg（npx 装的版本对不上）")
+        _kill_stuck_browser()
+        return browser.new_context(**base_kwargs), False
 
 
 # ==================== 获取北京时间 ====================
@@ -410,6 +568,35 @@ def format_wechat_msg(notice_msg: str, renew_status: str, service_data: dict, be
     return "\n".join(msg_lines)
 
 
+# ==================== 看门狗（防止静默卡死） ====================
+WATCHDOG_SECONDS = int(os.getenv("WATCHDOG_SECONDS", "900"))  # 默认 15 分钟硬超时
+
+
+def _start_watchdog() -> threading.Timer:
+    """超时后强杀浏览器并退出，避免像之前那样卡住 6 分钟以上没有输出"""
+
+    def _boom():
+        # os._exit 不会刷新缓冲区，必须先 flush，否则 CI 日志里啥也看不到
+        print(f"\n⏰ 看门狗触发：脚本运行超过 {WATCHDOG_SECONDS}s，强制中止！", flush=True)
+        _kill_stuck_browser()
+        try:
+            send_wechat(
+                f"❌ Katabump 脚本超时中止\n\n运行超过 {WATCHDOG_SECONDS}s 仍无结果。\n"
+                f"⏰ 北京时间：{get_beijing_time_str()}"
+            )
+        except Exception:
+            pass
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(3)
+
+    t = threading.Timer(WATCHDOG_SECONDS, _boom)
+    t.daemon = True
+    t.start()
+    return t
+
+
 # ==================== 主流程 ====================
 def main():
     beijing_now = get_beijing_time_str()
@@ -429,21 +616,31 @@ def main():
         "os": CAMOUFOX_OS,          # 伪装 OS 指纹（Turnstile 通过率最高 = windows）
         "locale": "zh-CN",
         "geoip": bool(PROXY_SERVER), # 有代理时按时区/locale 与出口 IP 对齐，避免指纹-IP 不一致
+        # 伪装另一 OS/GPU 时，canvas 读回随机数据（防指纹泄漏，与 LibreWolf/Tor 同机制）；
+        # 显式传 True 消除 LeakWarning，并加 i_know_what_im_doing 让 Camoufox 不再告警
+        "canvas_noise": True,
+        "i_know_what_im_doing": True,
     }
     if PROXY_SERVER:
         launch_kwargs["proxy"] = {"server": PROXY_SERVER}
+
+    # 🔑 关键前置检查：录屏需要 pip 版 playwright 自己的 ffmpeg，缺了会让
+    #    browser.new_context(record_video_dir=...) 直接抛错并卡死。先探测再决定是否录屏。
+    video_ok = ensure_playwright_ffmpeg()
 
     page = None
     try:
         print(f"🚀 启动 Camoufox (headless={headless_opt}, os={CAMOUFOX_OS})...")
         # Camoufox 是上下文管理器：进入时启动浏览器，退出时自动关闭
         with Camoufox(**launch_kwargs) as browser:
-            context = browser.new_context(
-                record_video_dir=VIDEO_DIR,
-                record_video_size={"width": 1280, "height": 720},
-                viewport={"width": 1920, "height": 1080},
-                locale="zh-CN",
-                extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+            context, video_ok = create_context(
+                browser,
+                {
+                    "viewport": {"width": 1920, "height": 1080},
+                    "locale": "zh-CN",
+                    "extra_http_headers": {"Accept-Language": "zh-CN,zh;q=0.9"},
+                },
+                video_ok,
             )
 
             # 全局注册 Canvas 点击高亮特效
@@ -535,13 +732,35 @@ def main():
         # 退出 with：context 关闭 -> 视频生成；browser 自动关闭
 
         videos = sorted(glob.glob(os.path.join(VIDEO_DIR, "*.webm")))
-        for v in videos:
-            print(f"🎬 运行视频已生成: {v}")
+        if videos:
+            for v in videos:
+                print(f"🎬 运行视频已生成: {v}")
+        elif video_ok:
+            print("ℹ️ 本次未生成视频文件（录屏被禁用或时长过短）")
 
     except Exception as e:
         print(f"❌ 运行发生异常: {e}")
         send_wechat(f"❌ Katabump 脚本运行异常\n\n错误信息: {e}\n⏰ 北京时间：{beijing_now}")
+        raise
+    finally:
+        # 无论成功失败，清掉可能残留的浏览器进程
+        _kill_stuck_browser()
 
 
 if __name__ == "__main__":
+    # 自检模式：只检查录屏 ffmpeg 是否可用（CI 里装完依赖后跑一遍，出问题立刻暴露）
+    if "--check-ffmpeg" in sys.argv:
+        print("=" * 60)
+        print(f"Python: {sys.version.split()[0]}  Platform: {sys.platform}")
+        print(f"缓存存放目录: {_browsers_base()}")
+        print(f"期望 ffmpeg 版本号: {_playwright_ffmpeg_revision() or '(读取失败)'}")
+        print(f"期望 ffmpeg 路径: {_ffmpeg_expected_path() or '(未知)'}")
+        print(f"已存在的 ffmpeg 目录: {glob.glob(os.path.join(_browsers_base(), 'ffmpeg-*'))}")
+        print(f"扫描到的可执行文件: {_ffmpeg_any_installed() or '(无)'}")
+        ok = ensure_playwright_ffmpeg()
+        print("=" * 60)
+        print("✅ 录屏可用" if ok else "⚠️ 录屏不可用（脚本会自动降级为只截图）")
+        sys.exit(0 if ok else 1)
+
+    _start_watchdog()
     main()
