@@ -311,19 +311,75 @@ def body_text(page) -> str:
         return page.content()
 
 
+# 企业微信机器人 text 消息 content 上限为 2048 字节（UTF-8），超了会直接报错整条发不出去。
+WECHAT_MAX_BYTES = 2000  # 留一点余量
+
+
+def _split_by_bytes(text: str, limit: int = WECHAT_MAX_BYTES) -> list:
+    """按 UTF-8 字节数切分文本，优先在换行处断开，避免把一行/一个字段劈成两半"""
+    pieces, buf, buf_bytes = [], [], 0
+    for line in text.splitlines(keepends=True):
+        line_bytes = len(line.encode("utf-8"))
+        # 单行就超限：硬切
+        if line_bytes > limit:
+            if buf:
+                pieces.append("".join(buf))
+                buf, buf_bytes = [], 0
+            chunk = ""
+            for ch in line:
+                if len((chunk + ch).encode("utf-8")) > limit:
+                    pieces.append(chunk)
+                    chunk = ch
+                else:
+                    chunk += ch
+            if chunk:
+                buf, buf_bytes = [chunk], len(chunk.encode("utf-8"))
+            continue
+        if buf_bytes + line_bytes > limit:
+            pieces.append("".join(buf))
+            buf, buf_bytes = [line], line_bytes
+        else:
+            buf.append(line)
+            buf_bytes += line_bytes
+    if buf:
+        pieces.append("".join(buf))
+    return [x for x in pieces if x.strip()]
+
+
 def send_wechat(content: str) -> bool:
+    """
+    发送企微文本消息。内容超过单条上限时自动分片发送（第 n/m 段），
+    全部片段成功才算成功。这样卡片字段再多也不会整条丢失。
+    """
     if not WECHAT_WEBHOOK_KEY:
         print("⚠️ 未配置 WECHAT_WEBHOOK_KEY，跳过企微通知")
         return False
+
     url = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={WECHAT_WEBHOOK_KEY}"
-    try:
-        resp = requests.post(url, json={"msgtype": "text", "text": {"content": content}}, timeout=15)
-        result = resp.json()
-        print(f"📤 企微响应结果: {result}")
-        return result.get("errcode") == 0
-    except Exception as e:
-        print(f"❌ 企微发送失败: {e}")
-        return False
+    total_bytes = len(content.encode("utf-8"))
+    chunks = _split_by_bytes(content)
+
+    if len(chunks) > 1:
+        print(f"📨 内容 {total_bytes} 字节超过单条上限 {WECHAT_MAX_BYTES}，分 {len(chunks)} 条发送")
+
+    all_ok = True
+    for idx, chunk in enumerate(chunks, 1):
+        body = chunk if len(chunks) == 1 else f"（{idx}/{len(chunks)}）\n{chunk}"
+        try:
+            resp = requests.post(
+                url, json={"msgtype": "text", "text": {"content": body}}, timeout=15
+            )
+            result = resp.json()
+            print(f"📤 企微响应结果[{idx}/{len(chunks)}]: {result}")
+            if result.get("errcode") != 0:
+                all_ok = False
+        except Exception as e:
+            print(f"❌ 企微发送失败[{idx}/{len(chunks)}]: {e}")
+            all_ok = False
+        if idx < len(chunks):
+            time.sleep(1)  # 避免触发企微频控（20 条/分钟）
+
+    return all_ok
 
 
 # ==================== Turnstile 验证处理 ====================
