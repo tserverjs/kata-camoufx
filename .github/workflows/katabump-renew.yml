@@ -3,7 +3,12 @@ name: 🖥️ Katabump Turnstile 自动续期（Camoufox 免费版）
 on:
   schedule:
     - cron: '0 2 * * *'  # 每天 UTC 02:00 (北京时间 10:00) 执行
-  workflow_dispatch:
+  workflow_dispatch:      # 支持在 Actions 页面手动触发
+  push:                   # 推送代码即触发一次，方便验证修复是否生效
+    branches: [main]
+    paths:
+      - 'renew-auto.py'
+      - '.github/workflows/katabump-renew.yml'
 
 env:
   TZ: Asia/Shanghai      # 🔑 全局配置为北京时间时区
