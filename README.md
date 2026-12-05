@@ -1,0 +1,139 @@
+# 🖥️ Katabump Turnstile 自动化登录与续期监控（Camoufox 免费版）
+
+本项目基于 Python 与 [Camoufox](https://camoufox.com)（开源、完全免费的反检测 Firefox 浏览器，MPL-2.0 许可）开发，实现了自动化登录 **Katabump Dashboard** (`dashboard.katabump.com`)、自动绕过 Cloudflare Turnstile 人机验证、进入服务器详情页并触发续期（Renew）。
+
+> **为什么从 CloakBrowser 换成 Camoufox？**
+> CloakBrowser 自 0.7.4 起必须配置 license key 才能启动（免费版限 1 并发，需手动领 key 放进 GitHub Secrets）。
+> Camoufox 是**纯开源、完全免费、无需任何 key、不限并发**的替代方案：`pip install` 即用，
+> 官方基准中 Turnstile 实测通过率 100%，且基于 Firefox 内核（检测库中 Chrome 特征最多、Firefox 最少，天然更不易被标记）。
+
+执行结果、警示信息以及服务器详细信息会集中整合，自动推送至企业微信机器人，并支持通过 GitHub Actions 进行每日定时调度与自动执行。
+
+---
+
+## ✨ 核心特性
+
+- 🛡️ **Cloudflare Turnstile 自动绕过**：结合 Camoufox 的 C++ 源码级反指纹能力与严格的 Token 注入检测，高成功率完成 Turnstile 人机验证。
+- 🆓 **零成本、零授权**：Camoufox 完全开源免费，无需 license key、无并发限制，比 CloakBrowser 省掉领 key 的步骤。
+- 🎯 **精准 UI 定位与弹窗处理**：自动适配 Filament / Laravel 框架的后台页面，精确定位 `#renew-modal` 模态框并自动点击提交。
+- ⚠️ **动态警示信息捕抓**：自动捕获并提取未到续期时间时的提示信息（例如：`You can't renew your server yet...`）。
+- 📊 **结构化数据提取**：自动读取并解析 `Service information` 卡片内容（包括 **Renew period**、**Expiry**、**Auto renew**、**Price**）。
+- 🎨 **视觉化调试与录屏**：
+  - 支持 Canvas 最顶层红色波纹点击高亮特效，便于精准跟踪模拟点击轨迹。
+  - 自动生成 WebM 操作录像与关键节点截图（以 GitHub Actions Artifacts 形式保存）。
+- 🌐 **代理弹性降级**：支持 GOST SOCKS5 代理隧道；若代理连接失败，自动无缝降级为网络直连模式运行。
+- ⏰ **北京时间自动对齐**：通知中的执行时间统一对齐为 **北京时间（UTC+8）**。
+
+---
+
+## 📁 目录结构
+
+```text
+.
+├── renew-auto.py               # 主 Python 自动续期脚本（Camoufox 版）
+├── renew-auto.py.back          # 原始 CloakBrowser 版备份
+├── .github/
+│   └── workflows/
+│       └── katabump-renew.yml   # GitHub Actions 工作流配置文件
+├── screenshots/               # 调试截图输出目录
+├── videos/                    # 操作录屏 (.webm) 输出目录
+└── README.md                  # 项目说明文档
+```
+
+---
+
+## 🛠️ 本地运行指南
+
+### 1. 基础环境准备
+需要 Python 3.11+ 环境（建议使用 Python 3.12，Camoufox 0.5.10+ 要求 3.11+）。
+
+```bash
+# 1. 克隆仓库
+git clone <your-repository-url>
+cd <repository-folder>
+
+# 2. 安装 Python 依赖（0.5.10 仍为 pre-release，需 --pre 拉最新版）
+pip install --upgrade pip
+pip install --pre "camoufox[geoip]" requests
+
+# 3. 下载配套的隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型
+python -m camoufox fetch
+```
+
+### 2. 设置环境变量
+
+在使用脚本前，请配置以下环境变量：
+
+| 环境变量名 | 必填 | 默认值 | 描述 |
+| :--- | :---: | :---: | :--- |
+| `KATABUMP_USER` | **是** | - | Katabump 账号邮箱 |
+| `KATABUMP_PASS` | **是** | - | Katabump 账号密码 |
+| `WECHAT_WEBHOOK_KEY` | 否 | `""` | 企业微信机器人的 Webhook Key |
+| `PROXY_SERVER` | 否 | `socks5://127.0.0.1:40000` | SOCKS5/HTTP 代理服务地址（置空则直连） |
+| `HEADLESS` | 否 | `virtual` | 运行模式：`virtual`（推荐，自带虚拟显示）/ `true`（纯无头）/ `false`（headed） |
+| `CAMOUFOX_OS` | 否 | `windows` | 伪装的 OS 指纹：`windows` / `macos` / `linux`（windows 的 Turnstile 通过率最高） |
+
+### 3. 运行脚本
+
+```bash
+python renew-auto.py
+```
+
+> Camoufox 的 `headless="virtual"` 会**自带虚拟显示**，在 Linux 服务器上无需再装 xvfb，直接运行即可。
+> 本地有显示器时设 `HEADLESS=false` 可看到浏览器窗口。
+
+---
+
+## 🚀 GitHub Actions 自动化部署
+
+仓库已包含 `.github/workflows/katabump-renew.yml`，支持每日自动运行与手动触发。
+
+### 1. 配置 GitHub Secrets
+
+进入 GitHub 仓库：**Settings** -> **Secrets and variables** -> **Actions** -> **New repository secret**，添加以下配置：
+
+- `KATABUMP_USER`: 你的 Katabump 账号邮箱
+- `KATABUMP_PASS`: 你的 Katabump 账号密码
+- `WECHAT_WEBHOOK_KEY`: 企业微信机器人的 Webhook Key
+- `GOST_PROXY` *(可选)*: GOST 代理节点地址（例：`relay+tls://user:pass@example.com:8443`）
+
+> **无需任何浏览器授权密钥** —— Camoufox 完全免费，这也是相比 CloakBrowser 版最大的简化。
+
+### 2. 工作流要点
+
+相比 CloakBrowser 版，本工作流做了以下调整：
+
+```text
+- 安装系统依赖：去掉 xvfb 与 Chromium 运行库，改为
+    npx playwright install-deps firefox   # 装 Firefox 运行库
+  + ffmpeg + 中文字体
+- 安装 Python 依赖：
+    pip install --pre "camoufox[geoip]" requests
+    python -m camoufox fetch
+- 运行步骤：去掉 xvfb-run，直接
+    python renew-auto.py
+  并设置 HEADLESS=virtual、CAMOUFOX_OS=windows
+```
+
+---
+
+## 📬 推送示例（企业微信）
+
+工作流运行完成后，企业微信机器人将收到如下格式的消息通知：
+
+```text
+━━━━━━━━━━━━━━━━━━━━
+🤖 Katabump 服务器自动续期通知
+📊 续期操作结果：⚠️ 续期受限/未到时间
+━━━━━━━━━━━━━━━━━━━━
+⚠️ 提示信息：
+You can't renew your server yet. You will be able to as of 11 October (in 2 day(s)).
+━━━━━━━━━━━━━━━━━━━━
+🖥️ 【Service Information 详细信息】
+• Renew period: Every 4 days
+• Expiry: 2026-10-12
+• Auto renew: Non
+• Price: 0 crédits
+━━━━━━━━━━━━━━━━━━━━
+⏰ 执行时间（北京时间）：2026-10-09 21:27:38
+```
