@@ -14,6 +14,8 @@
 ## ✨ 核心特性
 
 - 🛡️ **Cloudflare Turnstile 自动绕过**：结合 Camoufox 的 C++ 源码级反指纹能力与严格的 Token 注入检测，高成功率完成 Turnstile 人机验证。
+- 🀄 **浏览器中文化**：`locale=zh-CN` + `intl.locale.requested` 双管齐下，同时锁定 `navigator.language` / `Intl` / `Accept-Language` 与**浏览器 UI 语言**。
+- 🌏 **登录后实时语言探测 + 按钮自适应**：登录成功后读取 `navigator.language`，英文环境找 `See`，中文环境找 `查看`，两种文案互为兜底，站点语言与浏览器语言不一致时也不会整轮失败。
 - 🆓 **零成本、零授权**：Camoufox 完全开源免费，无需 license key、无并发限制，比 CloakBrowser 省掉领 key 的步骤。
 - 🎯 **精准 UI 定位与弹窗处理**：自动适配 Filament / Laravel 框架的后台页面，精确定位 `#renew-modal` 模态框并自动点击提交。
 - ⚠️ **动态警示信息捕抓**：自动捕获并提取未到续期时间时的提示信息（例如：`You can't renew your server yet...`）。
@@ -73,6 +75,7 @@ python -m camoufox fetch
 | `PROXY_SERVER` | 否 | `socks5://127.0.0.1:40000` | SOCKS5/HTTP 代理服务地址（置空则直连） |
 | `HEADLESS` | 否 | `virtual` | 运行模式：`virtual`（推荐，自带虚拟显示）/ `true`（纯无头）/ `false`（headed） |
 | `CAMOUFOX_OS` | 否 | `windows` | 伪装的 OS 指纹：`windows` / `macos` / `linux`（windows 的 Turnstile 通过率最高） |
+| `CAMOUFOX_LOCALE` | 否 | `zh-CN` | 浏览器语言：同时决定 `navigator.language`、`Intl`、`Accept-Language` 与浏览器 UI 语言 |
 | `ENABLE_VIDEO` | 否 | `true` | 是否录屏；设为 `false` 可彻底关闭（无 ffmpeg 时脚本也会自动关闭） |
 | `WATCHDOG_SECONDS` | 否 | `900` | 硬超时（秒）；超过后强制中止浏览器并推送企微告警，避免无限卡死 |
 
@@ -84,6 +87,69 @@ python renew-auto.py
 
 > Camoufox 的 `headless="virtual"` 会**自带虚拟显示**，在 Linux 服务器上无需再装 xvfb，直接运行即可。
 > 本地有显示器时设 `HEADLESS=false` 可看到浏览器窗口。
+
+---
+
+## 🀄 浏览器中文化与按钮自适应
+
+### 1. 中文环境的两层锁定
+
+Camoufox 的 `locale=` 参数和浏览器 **UI 语言** 是两个独立的开关，只设前者会留下"半中文化"痕迹
+（`navigator.language` 是 `zh-CN`，但 `input.validationMessage`、下载面板、右键菜单等 Gecko 内置文案仍是英文），
+这种混合状态真实浏览器不会出现。因此脚本同时设置：
+
+```python
+launch_kwargs = {
+    "locale": "zh-CN",                 # navigator.language / Intl / Accept-Language
+    "firefox_user_prefs": {
+        # 浏览器 UI 语言（Gecko 启动期 pref，库内部是 setdefault，显式传入即覆盖）
+        "intl.locale.requested": "zh-CN",
+        "intl.accept_languages": "zh-CN,zh",
+    },
+}
+```
+
+> ⚠️ `intl.locale.requested` **绝不能设为空字符串** —— 空值会让浏览器回落到宿主 OS 的语言。
+>
+> Camoufox 0.5.10+ 已把 Firefox 各语言包作为 packaged locale 打包进浏览器，
+> Gecko 会按 `fr-FR → fr`、`zh-CN → zh` 的规则正常协商命中。
+
+工作流里还会额外 `locale-gen` 生成 `zh_CN.UTF-8` 并装中文字体，避免中文界面出现方块字。
+
+### 2. 登录后语言探测 + See / 查看 自适应
+
+登录跳转成功后，脚本会先读一次浏览器真实语言环境：
+
+```text
+🌏 浏览器语言探测: navigator.language='zh-CN' navigator.languages=['zh-CN'] Intl='zh-CN' <html lang>='en'
+🀄 判定为中文环境，优先查找『查看』按钮
+✅ 命中按钮『查看』，选择器: a:has-text("查看") (第 0 个)
+```
+
+判定规则与查找策略：
+
+| 浏览器语言 | 优先查找 | 兜底 |
+| :--- | :--- | :--- |
+| `zh-*`（`navigator.language` 或 `Intl` 以 `zh` 开头） | **查看** | `See` |
+| `en-*` | **See** | `查看` |
+| 其它 / 探测失败 | `See` | `查看` |
+
+**为什么还要兜底？** 浏览器语言只决定 `navigator.language`，站点本身是否中文化由**服务端语言包**决定。
+Katabump 后台可能始终返回英文界面（此时中文环境里也只有 `See`），也可能某天跟随语言本地化
+（此时英文环境里只有 `查看`）。两者顺序不同但都保留，任何组合都能命中。
+
+查找时会遍历 `a` / `button` / `.btn` / `[role="button"]` 多种选择器，并逐个校验**可见 + 可用**，
+跳过隐藏的导航项；15 秒内循环重试，超时则推送企微告警并落盘 `04_see_button_missing.png` 截图。
+
+### 3. 连带的中文化兼容
+
+浏览器锁中文后，若站点跟随语言本地化，页面字段名也会变中文，因此一并做了兼容：
+
+- `Renew` 按钮：`Renew` → 兜底 `续期` / `续订`
+- Modal 确认按钮：`Confirm` → 兜底 `确认` / `续期`
+- 提示文案判定：`can't renew` → 兜底 `无法续期` / `不能续期` / `暂不可续期` / `还不能续期` / `续期时间`
+- 卡片字段提取：`Expiry` / `Renew period` / `Auto renew` / `Price` → 兼容 `到期时间` / `续期周期` / `自动续费` / `价格`
+- 卡片标题：`Service information` → 兼容 `服务信息`；`Server details` → 兼容 `服务器详情`
 
 ---
 
@@ -109,13 +175,13 @@ python renew-auto.py
 ```text
 - 安装系统依赖：去掉 xvfb 与 Chromium 运行库，改为
     npx playwright install-deps firefox   # 装 Firefox 运行库
-  + ffmpeg + 中文字体
+  + ffmpeg + 中文字体 + locale-gen zh_CN.UTF-8
 - 安装 Python 依赖：
     pip install --pre "camoufox[geoip]" requests
     python -m camoufox fetch
 - 运行步骤：去掉 xvfb-run，直接
     python renew-auto.py
-  并设置 HEADLESS=virtual、CAMOUFOX_OS=windows
+  并设置 HEADLESS=virtual、CAMOUFOX_OS=windows、CAMOUFOX_LOCALE=zh-CN
 ```
 
 ---

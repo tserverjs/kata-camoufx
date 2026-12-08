@@ -27,12 +27,25 @@ jobs:
         with:
           python-version: '3.12'   # Camoufox 0.5.10+ 要求 Python 3.11+
 
-      - name: 📦 安装系统依赖（中文字体）
+      - name: 📦 安装系统依赖（中文字体 + 中文 locale）
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-wqy-zenhei fonts-wqy-microhei
+          sudo apt-get install -y fonts-wqy-zenhei fonts-wqy-microhei locales
           # 说明：Firefox 运行库由下一步的 `python -m playwright install-deps firefox` 安装
           #      录屏 ffmpeg 也由 pip 版 playwright 安装，全程不再使用 npm/npx 版 playwright
+          # 生成中文 locale，保证 Camoufox 的浏览器 UI 语言能真正切到 zh-CN
+          #   —— Camoufox 的 locale=zh-CN 只改 navigator.language / Intl，
+          #      浏览器界面语言由 intl.locale.requested + 打包语言包协商决定。
+          sudo sed -i 's/^# *\(zh_CN.UTF-8 UTF-8\)/\1/' /etc/locale.gen || true
+          sudo locale-gen zh_CN.UTF-8 || echo "::warning title=locale-gen::中文 locale 生成失败，浏览器 UI 可能仍为英文（不影响 navigator.language=zh-CN）"
+          echo "✅ 已安装中文字体并生成 zh_CN.UTF-8 locale"
+
+      - name: 🀄 校验中文字体与 locale
+        run: |
+          echo "--- 已安装的中文字体 ---"
+          fc-list :lang=zh | head -10 || true
+          echo "--- 可用 locale ---"
+          locale -a | grep -i zh || echo "（未生成 zh locale，浏览器 UI 语言可能回落 en-US）"
 
       - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoufox
         run: |
@@ -107,6 +120,12 @@ jobs:
           # Camoufox 完全免费，无需 license key
           HEADLESS: "virtual"    # Camoufox 自带虚拟显示，无需 xvfb；最不易被识别
           CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹，Turnstile 通过率最高
+          # 浏览器语言（navigator.language / Intl / Accept-Language / UI 语言）
+          # 锁中文后，登录成功即优先查找『查看』按钮；英文环境则找『See』
+          CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'zh-CN' }}
+          # ⚠️ 这里刻意不设 LC_ALL：zh_CN.UTF-8 若生成失败会让 Python 输出退回 ASCII
+          #    编码，打印中文日志时直接 UnicodeEncodeError。浏览器 UI 语言由脚本传入的
+          #    intl.locale.requested pref 决定，不依赖进程 locale。
           # 录屏开关：仓库变量 ENABLE_VIDEO=false 可彻底关闭（脚本内也有 ffmpeg 缺失自动降级）
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警，避免像之前那样无限卡死
@@ -114,6 +133,7 @@ jobs:
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
+          echo "🀄 浏览器语言: ${CAMOUFOX_LOCALE}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
           python renew-auto.py
 

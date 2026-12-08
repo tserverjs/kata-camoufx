@@ -42,6 +42,10 @@ CAMOUFOX_HEADLESS = os.getenv("HEADLESS", "virtual")
 # 伪装 OS 指纹。Camoufox 基准中 Windows 身份 Turnstile 通过率最高（100%）。
 # 可选: "windows" / "macos" / "linux"。Linux runner 上也可伪装 windows。
 CAMOUFOX_OS = os.getenv("CAMOUFOX_OS", "windows")
+# 浏览器语言：同时决定 navigator.language（Intl API）与浏览器 UI 语言。
+# 注意：这里只把「浏览器/页面看到」的语言锁成中文，站点本身是否中文化由服务端决定，
+# 因此登录成功后还会实时探测一次真实语言，再决定找 See 还是 查看（见 find_ui_button）。
+CAMOUFOX_LOCALE = os.getenv("CAMOUFOX_LOCALE", "zh-CN")
 
 VIDEO_DIR = "./videos"
 SCREENSHOT_DIR = "./screenshots"
@@ -311,6 +315,122 @@ def body_text(page) -> str:
         return page.content()
 
 
+# ==================== 浏览器语言探测 & 按钮本地化 ====================
+# 语言 -> 按钮文案优先级。中文环境优先「查看」，英文环境优先「See」。
+# 但站点文案由服务端语言包决定，可能和浏览器语言不一致（Camoufox 已锁 zh-CN，
+# Katabump 后台仍可能返回英文），所以两种文案都保留为兜底，只是顺序不同。
+UI_BUTTON_TEXT = {
+    "zh": ["查看", "See"],
+    "en": ["See", "查看"],
+}
+UI_BUTTON_TEXT_DEFAULT = ["See", "查看"]
+
+
+def detect_browser_language(page) -> dict:
+    """
+    登录成功后探测浏览器的真实语言环境，返回：
+      navigator.language / navigator.languages / Intl 区域 / 页面 <html lang>
+
+    以 navigator.language 为判定依据（这是"浏览器语言"的权威值），
+    Intl 与 <html lang> 一并打印，方便 CI 日志里核对到底哪一层没中文化。
+    """
+    js = r"""
+    () => {
+        const out = { language: '', languages: [], intlLocale: '', htmlLang: '' };
+        try { out.language = navigator.language || ''; } catch (e) {}
+        try { out.languages = Array.from(navigator.languages || []); } catch (e) {}
+        try { out.intlLocale = Intl.DateTimeFormat().resolvedOptions().locale || ''; } catch (e) {}
+        try { out.htmlLang = document.documentElement.getAttribute('lang') || ''; } catch (e) {}
+        return out;
+    }
+    """
+    info = {"language": "", "languages": [], "intlLocale": "", "htmlLang": ""}
+    try:
+        data = page.evaluate(js) or {}
+        if isinstance(data, dict):
+            info.update({k: data.get(k, info[k]) for k in info})
+    except Exception as e:
+        print(f"  ⚠️ 读取浏览器语言失败: {e}")
+
+    print(f"🌏 浏览器语言探测: navigator.language={info['language']!r} "
+          f"navigator.languages={info['languages']!r} "
+          f"Intl={info['intlLocale']!r} <html lang>={info['htmlLang']!r}")
+    return info
+
+
+def _is_chinese_lang(lang_info: dict) -> bool:
+    """只要 navigator.language 或 Intl 区域以 zh 开头就判定为中文环境"""
+    for key in ("language", "intlLocale"):
+        val = str(lang_info.get(key) or "").strip().lower()
+        if val.startswith("zh"):
+            return True
+    return False
+
+
+def ui_button_candidates(lang_info: dict) -> list:
+    """按语言给出候选取值顺序：中文优先「查看」，英文优先「See」"""
+    if _is_chinese_lang(lang_info):
+        print("  🀄 判定为中文环境，优先查找『查看』按钮")
+        return list(UI_BUTTON_TEXT["zh"])
+    lang = str(lang_info.get("language") or "").strip().lower()
+    if lang.startswith("en"):
+        print("  🔤 判定为英文环境，优先查找『See』按钮")
+        return list(UI_BUTTON_TEXT["en"])
+    print(f"  🌐 未识别的语言 {lang!r}，按默认顺序尝试：{UI_BUTTON_TEXT_DEFAULT}")
+    return list(UI_BUTTON_TEXT_DEFAULT)
+
+
+def find_see_button(page, timeout: int = 15, lang_info: dict = None):
+    """
+    按浏览器语言定位详情页入口按钮（英文 See / 中文 查看），返回 (locator, 命中文案, 选择器)。
+
+    lang_info 传入已验证过的语言探测结果可避免重复探测；不传则自行探测。
+
+    实现要点：
+      1. 先按语言优先级试主文案，再试另一语言做兜底，避免因站点语言与浏览器语言
+         不一致（服务端语言包不中文化）导致整轮失败；
+      2. `a:has-text()` 之外还试 button / .btn / [role="button"] 等结构；
+      3. 逐个元素校验可见+可用，跳过隐藏的导航项。
+    """
+    if lang_info is None:
+        lang_info = detect_browser_language(page)
+    candidates = ui_button_candidates(lang_info)
+    deadline = time.time() + timeout
+    last_error = ""
+
+    while time.time() < deadline:
+        for text in candidates:
+            selectors = [
+                f'a:has-text("{text}")',
+                f'button:has-text("{text}")',
+                f'a.btn:has-text("{text}")',
+                f'button.btn:has-text("{text}")',
+                f'[role="button"]:has-text("{text}")',
+            ]
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel)
+                    total = loc.count()
+                except Exception as e:
+                    last_error = str(e)
+                    continue
+                # 限制探测数量，避免匹配到大量祖先节点时空转
+                for idx in range(min(total, 8)):
+                    try:
+                        item = loc.nth(idx)
+                        if item.is_visible() and item.is_enabled():
+                            print(f"  ✅ 命中按钮『{text}』，选择器: {sel} (第 {idx} 个)")
+                            return item, text, sel
+                    except Exception as e:
+                        last_error = str(e)
+                        continue
+        time.sleep(1)
+
+    if last_error:
+        print(f"  ℹ️ 查找按钮过程中的最后一次异常: {last_error}")
+    return None, "", ""
+
+
 # 企业微信机器人 text 消息 content 上限为 2048 字节（UTF-8），超了会直接报错整条发不出去。
 WECHAT_MAX_BYTES = 2000  # 留一点余量
 
@@ -452,11 +572,17 @@ def locate_and_click_renew(page) -> tuple[bool, str, str]:
     """
     print("🔍 正在精准检索 Renew 按钮...")
 
+    # 站点若跟随语言中文化，按钮会变成「续期」。中英文都覆盖，英文优先（Katabump 默认英文）。
     exact_selectors = [
         'button[data-bs-target="#renew-modal"]',
         'button.btn-outline-primary:has-text("Renew")',
         'button[data-bs-toggle="modal"]:has-text("Renew")',
-        'button:has-text("Renew")'
+        'button:has-text("Renew")',
+        # 中文兜底
+        'button[data-bs-target="#renew-modal"]:has-text("续期")',
+        'button:has-text("续期")',
+        'button:has-text("续订")',
+        'a:has-text("续期")',
     ]
 
     deadline = time.time() + 10
@@ -492,6 +618,8 @@ def locate_and_click_renew(page) -> tuple[bool, str, str]:
             '#renew-modal button[type="submit"]',
             '#renew-modal button:has-text("Renew")',
             '#renew-modal button:has-text("Confirm")',
+            '#renew-modal button:has-text("续期")',
+            '#renew-modal button:has-text("确认")',
             '#renew-modal button.btn-primary'
         ]
 
@@ -519,7 +647,12 @@ def locate_and_click_renew(page) -> tuple[bool, str, str]:
         notice_msg = fetch_alert_notice(page)
         if notice_msg:
             print(f"  ⚠️ 成功捕抓到续期提示信息: {notice_msg}")
-            status_desc = "⚠️ 续期受限/未到时间" if "can't renew" in notice_msg.lower() else "ℹ️ 续期提示"
+            low = notice_msg.lower()
+            # 站点可能已中文化，英文 "can't renew" 与中文「无法续期 / 还不能续期」都要识别
+            limited = any(k in low for k in ("can't renew", "cannot renew", "not able to renew")) or any(
+                k in notice_msg for k in ("无法续期", "不能续期", "暂不可续期", "还不能续期", "续期时间")
+            )
+            status_desc = "⚠️ 续期受限/未到时间" if limited else "ℹ️ 续期提示"
             return True, status_desc, notice_msg
 
         return True, "✅ 续期请求已提交", ""
@@ -773,8 +906,12 @@ def extract_server_details(page) -> dict:
     """
     print("📋 开始抓取详情页所有卡片信息（Server details / Service information）...")
 
-    # 等待核心关键字出现，确保 Ajax 内容渲染完毕
-    for key_term in ["Expiry", "Renew period", "Auto renew", "Price", "Server", "IP"]:
+    # 等待核心关键字出现，确保 Ajax 内容渲染完毕。
+    # 浏览器已锁定中文环境，若站点跟随语言中文化，卡片字段也会是中文，因此中英文关键字都探测。
+    for key_term in [
+        "Expiry", "Renew period", "Auto renew", "Price", "Server", "IP",
+        "到期", "续期", "自动续费", "价格", "服务器",
+    ]:
         try:
             page.locator(f'*:has-text("{key_term}")').first.wait_for(state="visible", timeout=6000)
             print(f"  ✅ 页面内容已渲染，捕获到关键节点: [{key_term}]")
@@ -836,10 +973,19 @@ def extract_service_info(page, sections: dict = None) -> dict:
         "Price": "未知",
     }
 
+    # 中英双语字段名（浏览器已锁中文，站点若跟随语言本地化则字段名也是中文）
+    FIELD_ALIASES = {
+        "Renew period": ["renew period", "续期周期", "续费周期", "续期"],
+        "Expiry": ["expiry", "到期", "过期", "到期时间", "过期时间"],
+        "Auto renew": ["auto renew", "自动续费", "自动续期"],
+        "Price": ["price", "价格", "费用", "金额"],
+    }
+
     # 在 Service information 卡片里找；找不到就全局找
     target = {}
     for title, kv in sections.items():
-        if "service" in title.lower():
+        low_title = title.lower()
+        if "service" in low_title or "服务" in title:
             target.update(kv)
     if not target:
         for kv in sections.values():
@@ -848,22 +994,32 @@ def extract_service_info(page, sections: dict = None) -> dict:
     # 大小写/近似匹配
     lower_map = {k.lower(): (k, v) for k, v in target.items()}
     for field in info:
-        if field.lower() in lower_map:
-            info[field] = lower_map[field.lower()][1]
-            continue
-        for lk, (orig_k, v) in lower_map.items():
-            if field.lower() in lk:
-                info[field] = v
+        keys = FIELD_ALIASES.get(field, [field.lower()])
+        matched = False
+        for want in keys:
+            if want in lower_map:
+                info[field] = lower_map[want][1]
+                matched = True
+                break
+            for lk, (orig_k, v) in lower_map.items():
+                if want in lk:
+                    info[field] = v
+                    matched = True
+                    break
+            if matched:
                 break
 
     # 展开在其它卡片里的情况（例如 Expiry 出现在 Server details）
     for field in list(info):
         if info[field] != "未知":
             continue
-        for kv in sections.values():
-            for k, v in kv.items():
-                if field.lower() in k.lower():
-                    info[field] = v
+        for want in FIELD_ALIASES.get(field, [field.lower()]):
+            for kv in sections.values():
+                for k, v in kv.items():
+                    if want in k.lower():
+                        info[field] = v
+                        break
+                if info[field] != "未知":
                     break
             if info[field] != "未知":
                 break
@@ -881,9 +1037,17 @@ SECTION_ALIAS = {
     "server details": "Server details",
     "service information": "Service information",
 }
+# 卡片标题的中文变体：浏览器已锁中文，站点若跟随语言本地化，标题也会是中文
+SECTION_CN_ALIAS = {
+    "服务器详情": "Server details",
+    "服务器信息": "Server details",
+    "服务信息": "Service information",
+    "服务器详细信息": "Service information",
+}
 # 这些字段优先展示，其余按原顺序追加
 PRIORITY_KEYS = [
     "expiry", "renew period", "auto renew", "price",
+    "到期", "到期时间", "续期周期", "自动续费", "价格",
     "server name", "name", "identifier", "id",
     "ip", "ip address", "address", "port", "node", "location",
     "status", "state", "plan", "type", "memory", "ram", "cpu", "disk", "storage",
@@ -950,7 +1114,9 @@ def format_wechat_msg(notice_msg: str, renew_status: str, sections: dict, beijin
         for real_title, kv in sections.items():
             if real_title in emitted:
                 continue
-            if key in real_title.lower():
+            # 中文卡片标题（站点跟随语言本地化）归一到同一张卡片上输出
+            cn_norm = SECTION_CN_ALIAS.get(real_title)
+            if key in real_title.lower() or (cn_norm and key in cn_norm.lower()):
                 _emit(real_title, SECTION_ALIAS.get(key, display.split(" ", 1)[-1]), kv)
                 break
 
@@ -1014,12 +1180,25 @@ def main():
         "headless": headless_opt,
         "humanize": True,
         "os": CAMOUFOX_OS,          # 伪装 OS 指纹（Turnstile 通过率最高 = windows）
-        "locale": "zh-CN",
+        "locale": CAMOUFOX_LOCALE,  # 中文环境：navigator.language + Intl API
         "geoip": bool(PROXY_SERVER), # 有代理时按时区/locale 与出口 IP 对齐，避免指纹-IP 不一致
         # 伪装另一 OS/GPU 时，canvas 读回随机数据（防指纹泄漏，与 LibreWolf/Tor 同机制）；
         # 显式传 True 消除 LeakWarning，并加 i_know_what_im_doing 让 Camoufox 不再告警
         "canvas_noise": True,
         "i_know_what_im_doing": True,
+    }
+    # 把浏览器 **UI 语言**（菜单/右键/内置提示，即 input.validationMessage、
+    # 下载面板等 Gecko 自带文案）也锁成中文。
+    #
+    # Camoufox 的 `locale=` 只负责 navigator.language / Intl / Accept-Language；
+    # UI 语言由 startup pref `intl.locale.requested` 决定，库内部对它是
+    # `setdefault(...)`，所以这里显式传入即可覆盖（Camoufox 0.5.10+ 已把 Firefox
+    # 语言包作为 packaged locale 打包进浏览器，zh-CN 会被 Gecko 正常协商命中）。
+    # ⚠️ 不要设成空字符串 —— 空值会让浏览器回落到宿主 OS 的语言。
+    launch_kwargs["firefox_user_prefs"] = {
+        "intl.locale.requested": CAMOUFOX_LOCALE,
+        # 让 HTTP 请求头 Accept-Language 与上面的语言一致（缺省时 Firefox 会按 OS 语言生成）
+        "intl.accept_languages": f"{CAMOUFOX_LOCALE},{CAMOUFOX_LOCALE.split('-')[0]}",
     }
     if PROXY_SERVER:
         launch_kwargs["proxy"] = {"server": PROXY_SERVER}
@@ -1031,14 +1210,19 @@ def main():
     page = None
     try:
         print(f"🚀 启动 Camoufox (headless={headless_opt}, os={CAMOUFOX_OS})...")
+        print(f"🀄 浏览器语言已锁定: {CAMOUFOX_LOCALE}"
+              f"（navigator.language / Intl / Accept-Language / UI 语言）")
         # Camoufox 是上下文管理器：进入时启动浏览器，退出时自动关闭
         with Camoufox(**launch_kwargs) as browser:
             context, video_ok = create_context(
                 browser,
                 {
                     "viewport": {"width": 1920, "height": 1080},
-                    "locale": "zh-CN",
-                    "extra_http_headers": {"Accept-Language": "zh-CN,zh;q=0.9"},
+                    "locale": CAMOUFOX_LOCALE,
+                    "extra_http_headers": {
+                        "Accept-Language": f"{CAMOUFOX_LOCALE},"
+                                            f"{CAMOUFOX_LOCALE.split('-')[0]};q=0.9"
+                    },
                 },
                 video_ok,
             )
@@ -1095,11 +1279,29 @@ def main():
                 send_wechat(f"❌ Katabump 登录失败\n\n未能跳转 Dashboard。\n⏰ 北京时间：{beijing_now}")
                 return
 
-            # ---------------- 2. 点击 See 进入详情页 ----------------
-            print("🔍 查找 Your servers 中的 'See' 按钮...")
-            see_btn = page.locator('a:has-text("See"), button:has-text("See")').first
-            see_btn.wait_for(state="visible", timeout=15000)
+            # ---------------- 2. 按浏览器语言查找并点击 See / 查看 进入详情页 ----------------
+            # 登录成功后先探测浏览器实际语言：
+            #   - 英文环境 -> 找 "See"
+            #   - 中文环境 -> 找 "查看"
+            # 两种文案互为兜底，避免站点语言包与浏览器语言不一致时整轮失败。
+            print("🔍 登录成功，开始探测浏览器语言并查找详情页入口按钮...")
+            lang_info = detect_browser_language(page)
+            ui_lang_desc = lang_info.get("language") or "未知"
 
+            see_btn, see_text, see_sel = find_see_button(page, timeout=15, lang_info=lang_info)
+            if see_btn is None:
+                print(f"  ⚠️ 未找到 See/查看 按钮（浏览器语言: {ui_lang_desc}）")
+                shot(page, "04_see_button_missing")
+                send_wechat(
+                    f"❌ Katabump 进入详情页失败\n\n"
+                    f"未找到『See』或『查看』按钮。\n"
+                    f"浏览器语言: {ui_lang_desc}\n"
+                    f"当前页面: {page.url}\n"
+                    f"⏰ 北京时间：{beijing_now}"
+                )
+                return
+
+            print(f"  👆 点击按钮『{see_text}』进入详情页（浏览器语言 {ui_lang_desc}）")
             visual_click_locator(page, see_btn)
 
             page.wait_for_load_state("domcontentloaded")
