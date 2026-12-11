@@ -2,8 +2,16 @@ name: 🖥️ Katabump Turnstile 自动续期（Camoufox 免费版）
 
 on:
   schedule:
-    - cron: '0 11 * * *'  # 每天 UTC 02:00 (北京时间 10:00) 执行
-  workflow_dispatch:      # 支持在 Actions 页面手动触发
+    # ⚠️ GitHub 原生 schedule 在个人低活跃仓库上会被延迟甚至整次跳过
+    #    （本仓库实测：配置 UTC 02:00，实际触发漂移到 09:46 / 10:52 / 12:43 / 14:06，
+    #      12-10 之后彻底不再触发）。
+    #    这里只作兜底，多设几个时间点提高命中率；
+    #    真正稳定的定时由外部 cron 调 workflow_dispatch 实现，见 README「定时触发」。
+    # 北京时间 10:00 / 18:00 / 23:00
+    - cron: '0 2 * * *'
+    - cron: '0 10 * * *'
+    - cron: '0 15 * * *'
+  workflow_dispatch:      # 支持在 Actions 页面 / 外部 cron 手动触发
   push:                   # 推送代码即触发一次，方便验证修复是否生效
     branches: [main]
     paths:
