@@ -8,9 +8,9 @@ on:
     #    这里只作兜底，多设几个时间点提高命中率；
     #    真正稳定的定时由外部 cron 调 workflow_dispatch 实现，见 README「定时触发」。
     # 北京时间 10:00 / 18:00 / 23:00
-    - cron: '0 2 * * *'
+    #- cron: '0 2 * * *'
     - cron: '0 10 * * *'
-    - cron: '0 15 * * *'
+    #- cron: '0 15 * * *'
   workflow_dispatch:      # 支持在 Actions 页面 / 外部 cron 手动触发
   push:                   # 推送代码即触发一次，方便验证修复是否生效
     branches: [main]
