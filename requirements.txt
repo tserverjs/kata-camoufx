@@ -1,0 +1,3 @@
+# Camoucat（原 Camoufox）：隐身 Firefox + myuri 拟人化输入
+camoucat[geoip]
+requests

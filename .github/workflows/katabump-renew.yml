@@ -1,4 +1,4 @@
-name: 🖥️ Katabump Turnstile 自动续期（Camoufox 免费版）
+name: 🖥️ Katabump Turnstile 自动续期（Camoucat / 原 Camoufox）
 
 on:
   schedule:
@@ -20,6 +20,10 @@ on:
 
 env:
   TZ: Asia/Shanghai      # 🔑 全局配置为北京时间时区
+  PYTHONUNBUFFERED: '1'  # 日志实时输出，便于排查卡在哪一步
+
+permissions:
+  contents: write        # 失败时把 run.log 上传到 Release，便于无登录查看日志
 
 jobs:
   monitor:
@@ -55,15 +59,18 @@ jobs:
           echo "--- 可用 locale ---"
           locale -a | grep -i zh || echo "（未生成 zh locale，浏览器 UI 语言可能回落 en-US）"
 
-      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoufox
+      - name: 📦 安装 Python 依赖 + Firefox 运行库 + 预下载 Camoucat
         run: |
           pip install --upgrade pip
-          # Camoufox 0.5.10 仍为 pre-release，需 --pre 拉最新版
-          pip install --pre "camoufox[geoip]" requests
-          # 下载配套的隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型
-          python -m camoufox fetch
+          # Camoucat（原 Camoufox）始终取最新版，不锁版本
+          pip install --upgrade -r requirements.txt
+          # 把实际装到的版本打进日志，下次再出问题可以直接对比
+          pip show camoucat camoucore | grep -E '^(Name|Version):'
+          # 下载与当前 camoucat/camoucore 配套的隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型
+          # 预下载失败不直接判死：脚本启动时 browser_path() 还会自动补下载
+          python -m camoucat fetch || echo "::warning title=Camoucat::camoucat fetch 失败，脚本启动时会自动重试下载"
 
-          # Camoufox 基于 Firefox，装齐 Firefox 所需系统运行库。
+          # Camoucat 基于 Firefox，装齐 Firefox 所需系统运行库。
           # runner 上 playwright 以非 root 运行，install-deps 需要 sudo；
           # 用 sudo 包一层（-E 保留 PATH，确保能找到当前 venv 的 python/playwright）。
           sudo -E "$(which python)" -m playwright install-deps firefox \
@@ -120,14 +127,23 @@ jobs:
             echo "PROXY_SERVER=" >> $GITHUB_ENV
           fi
 
-      - name: 🔍 运行 Katabump 监控续期脚本（Camoufox headless=virtual）
+      - name: 🔍 运行 Katabump 监控续期脚本（Camoucat headless=true）
         env:
           KATABUMP_USER: ${{ secrets.KATABUMP_USER }}
           KATABUMP_PASS: ${{ secrets.KATABUMP_PASS }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
-          # Camoufox 完全免费，无需 license key
-          HEADLESS: "virtual"    # Camoufox 自带虚拟显示，无需 xvfb；最不易被识别
-          CAMOUFOX_OS: "windows"  # 伪装 Windows 指纹，Turnstile 通过率最高
+          # Camoucat 完全免费，无需 license key
+          # 宿主 OS + headless=true 是 bothosting-camoufox 实测通过 Turnstile 最稳的组合；
+          # 跨 OS 身份（如 linux runner 伪装 windows）会开启 canvas 随机化，反而容易被标记。
+          HEADLESS: "true"
+          CAMOUCAT_OS: ${{ vars.CAMOUCAT_OS || 'linux' }}
+          CAMOUCAT_HUMANIZE: "true"
+          # 允许点击 Turnstile 跨域 iframe 里的复选框
+          CAMOUCAT_DISABLE_COOP: "true"
+          # 允许 page.evaluate("mw:...") 在页面世界读取 window.turnstile
+          CAMOUCAT_MAIN_WORLD_EVAL: "true"
+          # 有代理时按出口 IP 自动匹配时区/语言/WebRTC
+          CAMOUCAT_GEOIP: "true"
           # 浏览器语言（navigator.language / Intl / Accept-Language / UI 语言）
           # 锁中文后，登录成功即优先查找『查看』按钮；英文环境则找『See』
           CAMOUFOX_LOCALE: ${{ vars.CAMOUFOX_LOCALE || 'zh-CN' }}
@@ -138,12 +154,42 @@ jobs:
           ENABLE_VIDEO: ${{ vars.ENABLE_VIDEO || 'true' }}
           # 硬超时保护：超时自动中止并推送企微告警，避免像之前那样无限卡死
           WATCHDOG_SECONDS: "900"
+          # 登录页/续期弹窗 Turnstile 允许等待的最大秒数
+          TURNSTILE_TIMEOUT: "90"
+          # Turnstile 失败时清 Cookie、刷新登录页重试的最大次数
+          LOGIN_MAX_ATTEMPTS: "4"
         run: |
           echo "⏰ 当前运行时间（北京时间）：$(date)"
           echo "🌐 代理配置状态: ${PROXY_SERVER:-直连}"
           echo "🀄 浏览器语言: ${CAMOUFOX_LOCALE}"
+          echo "🧬 浏览器身份: Camoucat os=${CAMOUCAT_OS} headless=${HEADLESS}"
           echo "🎬 录屏开关: ${ENABLE_VIDEO}  看门狗: ${WATCHDOG_SECONDS}s"
-          python renew-auto.py
+          set -o pipefail
+          python renew-auto.py 2>&1 | tee run.log
+
+      - name: 📄 失败时上传运行日志到 Release（公开直链，便于排查）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: run-logs-latest
+        run: |
+          if [ ! -f run.log ]; then
+            echo "ℹ️ 未生成 run.log，跳过"
+            exit 0
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --target "$GITHUB_SHA" \
+              --title "🪵 KataBump 最近一次失败运行日志" \
+              --notes "由 GitHub Actions 自动更新：仅在工作流失败时上传本次 run.log，直接下载即可查看，便于排查 Turnstile/登录/续期问题。" \
+              --prerelease \
+              || echo "::warning title=日志 Release::创建 Release 失败（请确认 Actions 具有 contents: write 权限）"
+          fi
+          if gh release upload "$RELEASE_TAG" run.log --clobber; then
+            echo "✅ 运行日志已上传：https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/run.log"
+          else
+            echo "::warning title=日志 Release::上传 run.log 失败"
+          fi
 
       - name: 📷 上传调试截图
         if: always()

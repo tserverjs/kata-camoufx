@@ -1,11 +1,11 @@
-# 🖥️ Katabump Turnstile 自动化登录与续期监控（Camoufox 免费版）
+# 🖥️ Katabump Turnstile 自动化登录与续期监控（Camoucat / 原 Camoufox 免费版）
 
-本项目基于 Python 与 [Camoufox](https://camoufox.com)（开源、完全免费的反检测 Firefox 浏览器，MPL-2.0 许可）开发，实现了自动化登录 **Katabump Dashboard** (`dashboard.katabump.com`)、自动绕过 Cloudflare Turnstile 人机验证、进入服务器详情页并触发续期（Renew）。
+本项目基于 Python 与 [Camoucat](https://github.com/daijro/camoucat)（原 Camoufox；开源、完全免费的反检测 Firefox 浏览器，MPL-2.0 许可）开发，实现了自动化登录 **Katabump Dashboard** (`dashboard.katabump.com`)、自动绕过 Cloudflare Turnstile 人机验证、进入服务器详情页并触发续期（Renew）。
 
-> **为什么从 CloakBrowser 换成 Camoufox？**
+> **为什么从 CloakBrowser 换成 Camoucat（原 Camoufox）？**
 > CloakBrowser 自 0.7.4 起必须配置 license key 才能启动（免费版限 1 并发，需手动领 key 放进 GitHub Secrets）。
-> Camoufox 是**纯开源、完全免费、无需任何 key、不限并发**的替代方案：`pip install` 即用，
-> 官方基准中 Turnstile 实测通过率 100%，且基于 Firefox 内核（检测库中 Chrome 特征最多、Firefox 最少，天然更不易被标记）。
+> Camoucat 是**纯开源、完全免费、无需任何 key、不限并发**的替代方案：`pip install` 即用，
+> 基于 Firefox 内核（检测库中 Chrome 特征最多、Firefox 最少，天然更不易被标记）。
 
 执行结果、警示信息以及服务器详细信息会集中整合，自动推送至企业微信机器人，并支持通过 GitHub Actions 进行每日定时调度与自动执行。
 
@@ -13,10 +13,10 @@
 
 ## ✨ 核心特性
 
-- 🛡️ **Cloudflare Turnstile 自动绕过**：结合 Camoufox 的 C++ 源码级反指纹能力与严格的 Token 注入检测，高成功率完成 Turnstile 人机验证。
+- 🛡️ **Cloudflare Turnstile 自动绕过**：结合 Camoucat 的 C++ 源码级反指纹能力、驱动层 `humanize=True` 拟人化输入与 Token 稳定检测，高成功率完成 Turnstile 人机验证。
 - 🀄 **浏览器中文化**：`locale=zh-CN` + `intl.locale.requested` 双管齐下，同时锁定 `navigator.language` / `Intl` / `Accept-Language` 与**浏览器 UI 语言**。
 - 🌏 **登录后实时语言探测 + 按钮自适应**：登录成功后读取 `navigator.language`，英文环境找 `See`，中文环境找 `查看`，两种文案互为兜底，站点语言与浏览器语言不一致时也不会整轮失败。
-- 🆓 **零成本、零授权**：Camoufox 完全开源免费，无需 license key、无并发限制，比 CloakBrowser 省掉领 key 的步骤。
+- 🆓 **零成本、零授权**：Camoucat 完全开源免费，无需 license key、无并发限制，比 CloakBrowser 省掉领 key 的步骤。
 - 🎯 **精准 UI 定位与弹窗处理**：自动适配 Filament / Laravel 框架的后台页面，精确定位 `#renew-modal` 模态框并自动点击提交。
 - ⚠️ **动态警示信息捕抓**：自动捕获并提取未到续期时间时的提示信息（例如：`You can't renew your server yet...`）。
 - 📊 **全卡片结构化提取**：自动遍历详情页**所有卡片**并逐张解析（`Server details` + `Service information` + 其它），不再遗漏 Server details；按键值智能排序，纯按钮操作区自动跳过。
@@ -32,8 +32,9 @@
 
 ```text
 .
-├── renew-auto.py               # 主 Python 自动续期脚本（Camoufox 版）
+├── renew-auto.py               # 主 Python 自动续期脚本（Camoucat / 原 Camoufox 版）
 ├── renew-auto.py.back          # 原始 CloakBrowser 版备份
+├── requirements.txt            # Python 依赖（camoucat[geoip]、requests）
 ├── push-to-github.sh           # 一键创建仓库并推送（需 GITHUB_TOKEN）
 ├── .github/
 │   └── workflows/
@@ -48,19 +49,19 @@
 ## 🛠️ 本地运行指南
 
 ### 1. 基础环境准备
-需要 Python 3.11+ 环境（建议使用 Python 3.12，Camoufox 0.5.10+ 要求 3.11+）。
+需要 Python 3.11+ 环境（建议使用 Python 3.12，Camoucat 要求 3.11+）。
 
 ```bash
 # 1. 克隆仓库
 git clone <your-repository-url>
 cd <repository-folder>
 
-# 2. 安装 Python 依赖（0.5.10 仍为 pre-release，需 --pre 拉最新版）
+# 2. 安装 Python 依赖
 pip install --upgrade pip
-pip install --pre "camoufox[geoip]" requests
+pip install --upgrade -r requirements.txt
 
 # 3. 下载配套的隐身 Firefox 内核 + GeoIP 数据库 + fpgen 指纹模型
-python -m camoufox fetch
+python -m camoucat fetch
 ```
 
 ### 2. 设置环境变量
@@ -73,9 +74,11 @@ python -m camoufox fetch
 | `KATABUMP_PASS` | **是** | - | Katabump 账号密码 |
 | `WECHAT_WEBHOOK_KEY` | 否 | `""` | 企业微信机器人的 Webhook Key |
 | `PROXY_SERVER` | 否 | `socks5://127.0.0.1:40000` | SOCKS5/HTTP 代理服务地址（置空则直连） |
-| `HEADLESS` | 否 | `virtual` | 运行模式：`virtual`（推荐，自带虚拟显示）/ `true`（纯无头）/ `false`（headed） |
-| `CAMOUFOX_OS` | 否 | `windows` | 伪装的 OS 指纹：`windows` / `macos` / `linux`（windows 的 Turnstile 通过率最高） |
+| `HEADLESS` | 否 | `true` | 运行模式：`true`（纯无头，推荐）/ `false`（headed）；`virtual` 已弃用，仅兼容旧配置 |
+| `CAMOUCAT_OS` | 否 | 宿主 OS | 身份 OS：默认与宿主一致（Actions 上即 `linux`）；也可兼容旧变量 `CAMOUFOX_OS`。**不建议跨 OS 伪装**（会开启 canvas 随机化，Turnstile 反而更易被标记） |
 | `CAMOUFOX_LOCALE` | 否 | `zh-CN` | 浏览器语言：同时决定 `navigator.language`、`Intl`、`Accept-Language` 与浏览器 UI 语言 |
+| `TURNSTILE_TIMEOUT` | 否 | `90` | 登录页/续期弹窗 Turnstile 最长等待秒数（慢节点可再加大） |
+| `LOGIN_MAX_ATTEMPTS` | 否 | `4` | Turnstile 失败时清 Cookie、刷新登录页重试的最大次数 |
 | `ENABLE_VIDEO` | 否 | `true` | 是否录屏；设为 `false` 可彻底关闭（无 ffmpeg 时脚本也会自动关闭） |
 | `WATCHDOG_SECONDS` | 否 | `900` | 硬超时（秒）；超过后强制中止浏览器并推送企微告警，避免无限卡死 |
 
@@ -85,8 +88,7 @@ python -m camoufox fetch
 python renew-auto.py
 ```
 
-> Camoufox 的 `headless="virtual"` 会**自带虚拟显示**，在 Linux 服务器上无需再装 xvfb，直接运行即可。
-> 本地有显示器时设 `HEADLESS=false` 可看到浏览器窗口。
+> Camoucat 直接使用 `HEADLESS=true` 即可，Linux 服务器无需再装 xvfb；本地有显示器时设 `HEADLESS=false` 可看到浏览器窗口。
 
 ---
 
@@ -94,7 +96,7 @@ python renew-auto.py
 
 ### 1. 中文环境的两层锁定
 
-Camoufox 的 `locale=` 参数和浏览器 **UI 语言** 是两个独立的开关，只设前者会留下"半中文化"痕迹
+Camoucat 的 `locale=` 参数和浏览器 **UI 语言** 是两个独立的开关，只设前者会留下"半中文化"痕迹
 （`navigator.language` 是 `zh-CN`，但 `input.validationMessage`、下载面板、右键菜单等 Gecko 内置文案仍是英文），
 这种混合状态真实浏览器不会出现。因此脚本同时设置：
 
@@ -111,7 +113,7 @@ launch_kwargs = {
 
 > ⚠️ `intl.locale.requested` **绝不能设为空字符串** —— 空值会让浏览器回落到宿主 OS 的语言。
 >
-> Camoufox 0.5.10+ 已把 Firefox 各语言包作为 packaged locale 打包进浏览器，
+> Camoucat 已把 Firefox 各语言包作为 packaged locale 打包进浏览器，
 > Gecko 会按 `fr-FR → fr`、`zh-CN → zh` 的规则正常协商命中。
 
 工作流里还会额外 `locale-gen` 生成 `zh_CN.UTF-8` 并装中文字体，避免中文界面出现方块字。
@@ -153,6 +155,18 @@ Katabump 后台可能始终返回英文界面（此时中文环境里也只有 `
 
 ---
 
+## 🛡️ Turnstile 处理要点（参考 bothosting-camoufox）
+
+登录页和续期弹窗各有一个独立的 Cloudflare Turnstile，处理方式如下：
+
+- **浏览器配置**：使用宿主 OS 身份（`CAMOUCAT_OS=linux`）+ `HEADLESS=true`，开启 `humanize=True`（驱动层 myuri 拟人化鼠标/键盘/滚动）、`disable_coop=True`（允许点击 Turnstile 跨域 iframe 里的复选框）、`main_world_eval=True`（允许 `page.evaluate("mw:...")` 读取页面世界的 `window.turnstile`）；默认不再强制 `canvas_noise=True`。
+- **定位组件**：Turnstile 的 iframe 可能在 Shadow DOM 里，`frame_locator` / 普通 CSS 选择器找不到；脚本改为遍历 `page.frames`，用隐藏 input 的 id 与 frame name（`cf-chl-widget-xxxx`）精确对齐，并跳过 `-fr` 失败反馈 frame。
+- **点击与判定**：先等 3 秒让组件自动完成，再依次尝试点击 iframe 内的 checkbox / label / 常见坐标；只认隐藏 input 或 `window.turnstile.getResponse()` 返回的 Token，且 Token 需连续 1.5 秒保持不变；检测到失败反馈或错误文案时立即返回，交给上层刷新重试。
+- **失败重试**：登录阶段 Turnstile 失败/超时，会清 Cookie、刷新登录页重新拿挑战，最多 `LOGIN_MAX_ATTEMPTS` 次（默认 4）；失败会让工作流非零退出，不再用绿勾掩盖。
+- **续期弹窗**：打开续期弹窗后先检测并完成弹窗内的 Turnstile，然后再点击确认提交；顺序反了会被服务端拒绝并提示 `Please complete the captcha to continue`。
+
+---
+
 ## 🚀 GitHub Actions 自动化部署
 
 仓库已包含 `.github/workflows/katabump-renew.yml`，支持每日自动运行与手动触发。
@@ -166,7 +180,7 @@ Katabump 后台可能始终返回英文界面（此时中文环境里也只有 `
 - `WECHAT_WEBHOOK_KEY`: 企业微信机器人的 Webhook Key
 - `GOST_PROXY` *(可选)*: GOST 代理节点地址（例：`relay+tls://user:pass@example.com:8443`）
 
-> **无需任何浏览器授权密钥** —— Camoufox 完全免费，这也是相比 CloakBrowser 版最大的简化。
+> **无需任何浏览器授权密钥** —— Camoucat 完全免费，这也是相比 CloakBrowser 版最大的简化。
 
 ### 2. 工作流要点
 
@@ -174,14 +188,14 @@ Katabump 后台可能始终返回英文界面（此时中文环境里也只有 `
 
 ```text
 - 安装系统依赖：去掉 xvfb 与 Chromium 运行库，改为
-    npx playwright install-deps firefox   # 装 Firefox 运行库
+    python -m playwright install-deps firefox   # 装 Firefox 运行库
   + ffmpeg + 中文字体 + locale-gen zh_CN.UTF-8
 - 安装 Python 依赖：
-    pip install --pre "camoufox[geoip]" requests
-    python -m camoufox fetch
+    pip install -r requirements.txt
+    python -m camoucat fetch
 - 运行步骤：去掉 xvfb-run，直接
     python renew-auto.py
-  并设置 HEADLESS=virtual、CAMOUFOX_OS=windows、CAMOUFOX_LOCALE=zh-CN
+  并设置 HEADLESS=true、CAMOUCAT_OS=linux、CAMOUFOX_LOCALE=zh-CN
 ```
 
 ---

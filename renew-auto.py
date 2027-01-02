@@ -3,10 +3,10 @@
 """
 Katabump 自动登录与服务器续期监控脚本（动态 Alert 捕获与北京时间版）
 
-浏览器引擎：Camoufox（开源、完全免费、无需 license key）
+浏览器引擎：Camoucat（原 Camoufox；开源、完全免费、无需 license key）
 - 基于定制 Firefox 内核，C++ 源码级指纹补丁，Turnstile/Cloudflare 通过率高
-- Playwright 兼容 API；本脚本用 camoufox.sync_api.Camoufox（上下文管理器）
-- 相比原 CloakBrowser 版：无需领 key、无并发限制、Linux runner 用 headless="virtual"
+- Playwright 兼容 API；优先用 camoucat.sync_api.Camoucat，缺失时回退 camoufox.sync_api.Camoufox
+- 浏览器身份默认跟随宿主 OS，headless=true；Turnstile 处理参考 tserverjs/bothosting-camoufox
 
 - 修复：模态框提交后显式等待 .alert 动态生成，精准抓取未到续期时间提示
 - 完整提取 Service Information 参数（Expiry, Renew period, Auto renew, Price）
@@ -16,14 +16,31 @@ Katabump 自动登录与服务器续期监控脚本（动态 Alert 捕获与北�
 import os
 import sys
 import glob
+import math
+import random
+import re
 import signal
 import subprocess
 import threading
 import time
+import warnings
 from datetime import datetime, timezone, timedelta
 
 import requests
-from camoufox.sync_api import Camoufox
+
+# camoufox 0.5.11+ 会打印“Camoufox is now Camoucat”的 FutureWarning，日志里噪音较大
+warnings.filterwarnings("ignore", message="Camoufox is now Camoucat.*")
+warnings.filterwarnings("ignore", category=FutureWarning, module=r"camoucore\.camoufox.*")
+
+# Camoucat（原 Camoufox）是现在的官方包名；同时兼容旧的 camoufox 包。
+# 两者提供同一个 camoufox/camoucat 兼容层，旧包现在只是转发到 camoucat。
+try:
+    from camoucat.sync_api import Camoucat as Camoufox
+except ImportError:
+    try:
+        from camoufox.sync_api import Camoufox
+    except ImportError:
+        Camoufox = None
 
 # ==================== 配置项 ====================
 TARGET_URL = "https://dashboard.katabump.com/auth/login"
@@ -33,15 +50,55 @@ ACCOUNT_PASS = os.getenv("KATABUMP_PASS", "your_password")
 PROXY_SERVER = os.getenv("PROXY_SERVER", "socks5://127.0.0.1:40000")  # 无代理可留空 ""
 WECHAT_WEBHOOK_KEY = os.getenv("WECHAT_WEBHOOK_KEY", "")
 
-# Camoufox 完全免费，无需 license key。
-# HEADLESS 在 GitHub Actions (Linux) 上建议设为 "virtual"：
-#   - "virtual" : Camoufox 自带虚拟显示（最稳，headless 最不易被识别）
-#   - "true"    : 纯 headless
-#   - "false"   : headed（本地有显示器时）
-CAMOUFOX_HEADLESS = os.getenv("HEADLESS", "virtual")
-# 伪装 OS 指纹。Camoufox 基准中 Windows 身份 Turnstile 通过率最高（100%）。
-# 可选: "windows" / "macos" / "linux"。Linux runner 上也可伪装 windows。
-CAMOUFOX_OS = os.getenv("CAMOUFOX_OS", "windows")
+
+def _env_bool(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _host_os() -> str:
+    if sys.platform.startswith("win"):
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
+
+# Camoucat（原 Camoufox）完全免费，无需 license key。
+# 根据 bothosting-camoufox 的实测经验：
+#   - headless=true（宿主 OS 身份）通过 Turnstile 最稳；
+#   - 跨 OS 身份会触发 canvas 随机化（读起来像 LibreWolf），反而容易被标记；
+#   - "virtual" 已被上游标记为弃用，仅作为兼容选项保留。
+CAMOUFOX_HEADLESS = (
+    os.getenv("CAMOUCAT_HEADLESS") or os.getenv("HEADLESS") or "true"
+).strip()
+# 登录页 Turnstile 最长等待秒数（慢节点/慢代理时 60 仍可能不够）
+TURNSTILE_TIMEOUT = int(os.getenv("TURNSTILE_TIMEOUT", "90") or "90")
+# 登录最多尝试次数（Turnstile 失败/页面加载超时时会清 Cookie、刷新登录页重试）
+LOGIN_MAX_ATTEMPTS = int(os.getenv("LOGIN_MAX_ATTEMPTS", "4") or "4")
+# 身份 OS：默认与宿主一致（Actions 的 Ubuntu runner 即 linux）。
+# 跨 OS 身份需要开启 canvas 随机化，反而降低 Turnstile 通过率。
+CAMOUFOX_OS = (
+    os.getenv("CAMOUCAT_OS") or os.getenv("CAMOUFOX_OS") or _host_os()
+).strip() or _host_os()
+# 驱动侧拟人化鼠标/键盘/滚动（myuri）
+CAMOUFOX_HUMANIZE = _env_bool("CAMOUCAT_HUMANIZE", True)
+# 关闭 COOP，允许点击 Turnstile 跨域 iframe 里的复选框
+CAMOUFOX_DISABLE_COOP = _env_bool("CAMOUCAT_DISABLE_COOP", True)
+# 允许 page.evaluate("mw:...") 在页面世界执行（读取 window.turnstile 等）
+CAMOUFOX_MAIN_WORLD_EVAL = _env_bool("CAMOUCAT_MAIN_WORLD_EVAL", True)
+# 有代理时按出口 IP 自动匹配时区/语言/WebRTC
+CAMOUFOX_GEOIP = _env_bool("CAMOUCAT_GEOIP", True)
+# 默认不传 canvas_noise：宿主 OS 身份 + stock Firefox 最自然；跨 OS 时 Camoucat 会自动开启
+_CANVAS_NOISE_RAW = (
+    os.getenv("CAMOUCAT_CANVAS_NOISE") or os.getenv("CAMOUFOX_CANVAS_NOISE") or ""
+).strip().lower()
+CAMOUFOX_CANVAS_NOISE = (
+    None if _CANVAS_NOISE_RAW == ""
+    else _CANVAS_NOISE_RAW in ("1", "true", "yes")
+)
 # 浏览器语言：同时决定 navigator.language（Intl API）与浏览器 UI 语言。
 # 注意：这里只把「浏览器/页面看到」的语言锁成中文，站点本身是否中文化由服务端决定，
 # 因此登录成功后还会实时探测一次真实语言，再决定找 See 还是 查看（见 find_ui_button）。
@@ -215,9 +272,11 @@ def get_beijing_time_str() -> str:
     return datetime.now(beijing_tz).strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ==================== Canvas 全局最顶层点击高亮特效 ====================
+# ==================== Canvas 点击高亮特效（仅顶层页面） ====================
 INIT_CANVAS_RIPPLE_JS = """
-window.drawClickRipple = function(x, y) {
+// 只在顶层页面注入，不进 Turnstile 等跨域 iframe，避免在被检测的 frame 里留下额外 DOM / 全局变量
+if (window.top === window) {
+  window.drawClickRipple = function(x, y) {
     try {
         let canvas = document.getElementById('global-click-ripple-canvas');
         if (!canvas) {
@@ -255,46 +314,67 @@ window.drawClickRipple = function(x, y) {
     } catch(e) {
         console.error('Ripple Canvas Error:', e);
     }
-};
+  };
+  // 真实鼠标按下时自动画圈（与 humanize 点击同步，不再由 Python 侧手算坐标/时间）
+  document.addEventListener('mousedown', function (e) {
+    if (e.isTrusted && window.drawClickRipple) window.drawClickRipple(e.clientX, e.clientY);
+  }, true);
+}
 """
 
 
-def trigger_ripple(page, x: float, y: float):
-    """通过 Canvas 绘制全局红色透明圆圈与扩散动画"""
+# ==================== 人类化交互 ====================
+def human_pause(page, low_ms: int = 120, high_ms: int = 420) -> None:
+    """随机停顿，避免每次动作间隔一模一样"""
     try:
-        page.evaluate(f"window.drawClickRipple && window.drawClickRipple({x}, {y})")
+        page.wait_for_timeout(random.randint(low_ms, high_ms))
     except Exception:
         pass
 
 
 def visual_click_locator(page, locator) -> bool:
-    """带 Canvas 红色圆圈特效的模拟点击"""
+    """
+    人类化点击。
+
+    真正的轨迹/落点/按压时长由 Camoucat 的 humanize=True（Myuri）在驱动层接管，
+    Locator.click() 会自动走曲线移动、随机落点与按压时长。
+    这里不再自己写固定 steps=10 / 固定 sleep 的 page.mouse.down/up：
+    那不仅机械，还绕过了 humanize。红色圆圈由页面 mousedown 监听自动绘制。
+    """
     try:
-        locator.scroll_into_view_if_needed(timeout=5000)
-        time.sleep(0.3)
-        box = locator.bounding_box()
-        if box and box["width"] > 0 and box["height"] > 0:
-            x = box["x"] + box["width"] / 2
-            y = box["y"] + box["height"] / 2
-            print(f"  🎯 触发红色圆圈高亮点击: ({x:.1f}, {y:.1f})")
-            page.mouse.move(x, y, steps=10)
-            time.sleep(0.1)
-            trigger_ripple(page, x, y)
-            time.sleep(0.15)
-            page.mouse.down()
-            time.sleep(0.08)
-            page.mouse.up()
-            time.sleep(0.2)
-            return True
-        else:
-            locator.click(force=True)
-            return True
+        locator.click(timeout=15000)
+        human_pause(page)
+        return True
     except Exception as e:
-        print(f"  ⚠️ 坐标点击异常，降级原生点击: {e}")
+        print(f"  ⚠️ 人类化点击异常，降级强制点击: {e}")
         try:
-            locator.click(force=True)
+            locator.click(force=True, timeout=10000)
             return True
-        except Exception:
+        except Exception as e2:
+            print(f"  ❌ 点击失败: {e2}")
+            return False
+
+
+def human_type_locator(page, locator, text: str) -> bool:
+    """
+    人类化输入：先点击聚焦，再逐字 press_sequentially。
+    humanize=True 时键盘通道也由 Myuri 接管（随机节奏与按键时长）；
+    没有 humanize 时退化为逐字输入（delay 随机）。
+    """
+    try:
+        locator.click(timeout=15000)
+        human_pause(page, 150, 500)
+        if text:
+            locator.press_sequentially(text, delay=random.randint(45, 110))
+        human_pause(page, 200, 600)
+        return True
+    except Exception as e:
+        print(f"  ⚠️ 人类化输入异常，降级 fill: {e}")
+        try:
+            locator.fill(text)
+            return True
+        except Exception as e2:
+            print(f"  ❌ 输入失败: {e2}")
             return False
 
 
@@ -503,37 +583,386 @@ def send_wechat(content: str) -> bool:
 
 
 # ==================== Turnstile 验证处理 ====================
-def ensure_turnstile_passed(page, timeout=35) -> bool:
-    print("🛡️ 开始进行 Turnstile 验证检查...")
+# 说明：以下实现参考 tserverjs/bothosting-camoufox 的 Turnstile 处理。
+# 关键点：
+#   1. 站点的 Turnstile iframe 可能在 Shadow DOM 里，frame_locator/普通选择器找不到，
+#      但 page.frames 里能拿到它；点击时按 widget id 与 frame.name 对齐。
+#   2. 登录成功后跳转到 Dashboard，登录页的 Turnstile 就消失了；
+#      续期弹窗里还有第二个 Turnstile，必须在点击确认前完成。
+#   3. Camoucat 的 page.evaluate 默认在隔离世界执行，读 window.turnstile
+#      需要 "mw:" 前缀（launch 时 main_world_eval=True）。
+#   4. Token 出现后还要稳定 1.5s 才算通过，避免读到瞬时值。
+def normalize_text(text: str) -> str:
+    return " ".join((text or "").replace("\u00a0", " ").split())
+
+
+def _human_pause_sec(min_sec: float = 0.08, max_sec: float = 0.25) -> None:
+    time.sleep(random.uniform(min_sec, max_sec))
+
+
+_MOUSE_POS = {}
+
+
+def _viewport_size(page) -> tuple:
+    try:
+        vs = page.viewport_size
+        if vs:
+            return int(vs.get("width") or 1280), int(vs.get("height") or 720)
+    except Exception:
+        pass
+    try:
+        size = page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
+        return int(size.get("w") or 1280), int(size.get("h") or 720)
+    except Exception:
+        return 1280, 720
+
+
+def _bezier_points(p0, p1, p2, p3, n: int):
+    pts = []
+    for i in range(1, n + 1):
+        t = i / n
+        mt = 1.0 - t
+        x = mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t ** 3 * p3[0]
+        y = mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t ** 3 * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def human_mouse_move(page, x: float, y: float) -> None:
+    """用带随机控制点的三次贝塞尔曲线移动鼠标（更接近真人轨迹）。"""
+    key = id(page)
+    vw, vh = _viewport_size(page)
+    start = _MOUSE_POS.get(key)
+    if start is None or not (0 <= start[0] <= vw) or not (0 <= start[1] <= vh):
+        start = (random.uniform(vw * 0.15, vw * 0.85), random.uniform(vh * 0.15, vh * 0.85))
+
+    dx, dy = x - start[0], y - start[1]
+    dist = math.hypot(dx, dy)
+    if dist < 2:
+        page.mouse.move(x, y)
+        _MOUSE_POS[key] = (x, y)
+        return
+
+    nx, ny = -dy / dist, dx / dist
+    bend1 = random.uniform(-0.22, 0.22) * dist
+    bend2 = random.uniform(-0.18, 0.18) * dist
+    c1 = (
+        start[0] + dx * random.uniform(0.2, 0.4) + nx * bend1,
+        start[1] + dy * random.uniform(0.2, 0.4) + ny * bend1,
+    )
+    c2 = (
+        start[0] + dx * random.uniform(0.6, 0.8) + nx * bend2,
+        start[1] + dy * random.uniform(0.6, 0.8) + ny * bend2,
+    )
+    skip_every = random.randint(2, 4)
+    for i, (px, py) in enumerate(_bezier_points(start, c1, c2, (x, y), random.randint(18, 30))):
+        page.mouse.move(px, py)
+        if i % skip_every == 0:
+            time.sleep(random.uniform(0.004, 0.016))
+    _human_pause_sec(0.04, 0.12)
+    page.mouse.move(x, y)
+    _MOUSE_POS[key] = (x, y)
+
+
+def human_click_point(page, x: float, y: float) -> None:
+    """在页面坐标处执行一次带随机停顿、真实按下/抬起的点击。"""
+    human_mouse_move(page, x, y)
+    _human_pause_sec(0.05, 0.16)
+    page.mouse.down()
+    time.sleep(random.uniform(0.045, 0.13))
+    page.mouse.up()
+    _human_pause_sec(0.06, 0.18)
+
+
+def _turnstile_inputs(page, scope: str = "") -> list:
+    """读取指定范围内的 Turnstile 隐藏 token input，返回 [(input_id, value), ...]。"""
+    try:
+        root = page.locator(scope) if scope else page
+        loc = root.locator(
+            'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+        )
+        out = []
+        for i in range(loc.count()):
+            el = loc.nth(i)
+            out.append((el.get_attribute("id") or "", el.get_attribute("value") or ""))
+        return out
+    except Exception:
+        return []
+
+
+def _turnstile_global_response(page) -> str:
+    """兜底：直接向页面上的 turnstile 实例查询 response token。"""
+    expr = """() => {
+        try {
+            if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
+                return window.turnstile.getResponse() || '';
+            }
+        } catch (e) {}
+        return '';
+    }"""
+    if CAMOUFOX_MAIN_WORLD_EVAL:
+        # Camoucat 的 page.evaluate 默认在隔离世界执行，看不到页面自己的 window.turnstile；
+        # "mw:" 前缀让它在页面世界执行（需要 launch 时 main_world_eval=True）。
+        try:
+            val = page.evaluate("mw:" + expr)
+            if val:
+                return str(val)
+        except Exception:
+            pass
+    try:
+        val = page.evaluate(expr)
+        return str(val or "")
+    except Exception:
+        return ""
+
+
+def get_turnstile_token(page, scope: str = "") -> str:
+    """读取 Turnstile 生成的 token；scope 可限定到具体表单/弹窗，避免串 token。"""
+    for _, value in _turnstile_inputs(page, scope):
+        if len(value) > 20:
+            return value
+    glob = _turnstile_global_response(page)
+    if len(glob) > 20:
+        return glob
+    return ""
+
+
+def turnstile_widget_ids(page, scope: str = "") -> list:
+    """由隐藏 input 的 id 推导 Turnstile widget id（cf-chl-widget-xxxx_response -> cf-chl-widget-xxxx）。"""
+    ids = []
+    for input_id, _ in _turnstile_inputs(page, scope):
+        if input_id.endswith("_response"):
+            ids.append(input_id[: -len("_response")])
+        elif input_id:
+            ids.append(input_id)
+    return ids
+
+
+def turnstile_present(page, scope: str = "") -> bool:
+    """判断指定范围内当前是否有一个 Turnstile 组件（含 Shadow DOM 场景的帧兜底）。"""
+    try:
+        root = page.locator(scope) if scope else page
+        if root.locator(
+            '.cf-turnstile, input[name="cf-turnstile-response"], '
+            'textarea[name="cf-turnstile-response"], '
+            'iframe[src*="challenges.cloudflare.com"]'
+        ).count() > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        for frame in page.frames:
+            if "challenges.cloudflare.com" in (getattr(frame, "url", "") or ""):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def ensure_turnstile_passed(page, timeout=None, scope: str = "") -> bool:
+    """
+    等待并完成指定范围内的 Turnstile 验证。
+
+    实测要点：
+    1. 站点的 Turnstile iframe 可能位于 Shadow DOM 中，普通 CSS 选择器 / frame_locator
+       找不到；但 page.frames 里能拿到该 frame，并可通过隐藏 input 的 id 与 frame.name
+       对齐（cf-chl-widget-xxxx）。
+    2. 登录页有 Turnstile，续期弹窗里还有一个独立的 Turnstile；点击前都必须先通过。
+    """
+    timeout = TURNSTILE_TIMEOUT if timeout is None else timeout
+    label = f"scope={scope}" if scope else "scope=all"
+    print(f"🛡️ 开始进行 Turnstile 验证检查（{label}）...")
     deadline = time.time() + timeout
-    clicked = False
+    last_click = {}
+    click_attempt = {}
+    last_debug = 0.0
+    feedback_count = 0
+    last_token = ""
+    token_seen_at = 0.0
+    started_at = time.time()
+    click_positions = [{"x": 30, "y": 32}, {"x": 45, "y": 32}, {"x": 60, "y": 32}]
 
     while time.time() < deadline:
+        # 1) 检查目标范围内的隐藏 input token
+        token = get_turnstile_token(page, scope)
+        if token:
+            now = time.time()
+            if token != last_token:
+                last_token = token
+                token_seen_at = now
+                print("  ℹ️ Turnstile 已生成 Token，等待验证稳定…")
+            elif now - token_seen_at >= 1.5:
+                print("  🎉 Turnstile 验证通过（Token 已稳定）")
+                return True
+            time.sleep(0.4)
+            continue
+        else:
+            last_token = ""
+            token_seen_at = 0.0
+
+        # 2) 找到对应的 Turnstile frame（按 widget id 精确匹配；跳过其它 iframe）
+        widget_ids = turnstile_widget_ids(page, scope)
+        cf_frames = []
         try:
-            token_input = page.locator('input[name="cf-turnstile-response"]')
-            if token_input.count() > 0:
-                token_val = token_input.first.get_attribute("value")
-                if token_val and len(token_val) > 20:
-                    print("  🎉 Turnstile 验证通过（Token 成功注入）")
-                    return True
+            for f in page.frames:
+                url = getattr(f, "url", "") or ""
+                name = getattr(f, "name", "") or ""
+                if "challenges.cloudflare.com" not in url:
+                    continue
+                # -fr 是 Turnstile 的失败反馈 frame；不是验证组件，不能点击它
+                if name.endswith("-fr"):
+                    continue
+                if widget_ids:
+                    matched = False
+                    for w in widget_ids:
+                        if not w:
+                            continue
+                        short = w[len("cf-chl-widget-"):] if w.startswith("cf-chl-widget-") else w
+                        if w == name or w in url or (short and short in url):
+                            matched = True
+                            break
+                    if matched:
+                        cf_frames.append(f)
+                elif "turnstile" in url or "cf-chl" in url or name.startswith("cf-chl"):
+                    cf_frames.append(f)
+        except Exception:
+            cf_frames = []
+
+        # 出现 Turnstile 反馈 frame 通常代表本轮验证失败，快速返回给上层刷新重试，
+        # 不要干等整个 timeout。
+        try:
+            fb = [
+                f for f in page.frames
+                if (getattr(f, "name", "") or "").endswith("-fr")
+            ]
+            feedback_count = feedback_count + 1 if fb else 0
+            if feedback_count >= 2:
+                print("  ⚠️ 检测到 Turnstile 失败反馈报告（Feedback），结束本轮验证")
+                return False
         except Exception:
             pass
 
-        if not clicked:
-            try:
-                iframe = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
-                cb = iframe.locator("input[type='checkbox']")
+        # Turnstile iframe 加载失败（网络切换 / 浏览器错误页）时快速返回，让上层刷新重试
+        try:
+            if any(
+                (getattr(f, "url", "") or "").startswith(("chrome-error://", "about:neterror"))
+                for f in page.frames
+            ):
+                print("  ⚠️ Turnstile iframe 加载失败（网络错误），结束本轮验证")
+                return False
+        except Exception:
+            pass
 
-                if cb.count() > 0 and cb.first.is_visible(timeout=1000):
-                    print("  🎯 发现 Turnstile 复选框，尝试触发点击...")
-                    visual_click_locator(page, cb.first)
-                    clicked = True
+        for frame in cf_frames:
+            key = (
+                getattr(frame, "name", "") or "",
+                (getattr(frame, "url", "") or "")[:160],
+            )
+            now = time.time()
+            if now - last_click.get(key, 0.0) < 3.0:
+                continue
+
+            # Turnstile frame 内出现明确错误提示时，跳过点击，快速失败重试
+            try:
+                ftxt = normalize_text(frame.locator("body").inner_text(timeout=800))
             except Exception:
-                pass
+                ftxt = ""
+            if ftxt and re.search(
+                r"验证失败|出错|请重试|无法验证|verification failed|something went wrong|"
+                r"try again|failed to verify|no se pudo verificar|échec|erreur|fehlgeschlagen",
+                ftxt,
+                re.I,
+            ):
+                print(f"  ⚠️ Turnstile 组件报错: {ftxt[:120]}")
+                return False
+
+            # 先给 Turnstile 一点自动完成的时间，避免刚加载就连续点击干扰挑战
+            if now - started_at < 3.0:
+                continue
+
+            clicked = False
+            # 2a) 如果页面已经出现 checkbox / label，优先用模拟人类点击
+            for sel in ('input[type="checkbox"]', '[role="checkbox"]', "label"):
+                try:
+                    loc = frame.locator(sel)
+                    if loc.count() > 0:
+                        target = loc.first
+                        ok = visual_click_locator(page, target)
+                        if not ok:
+                            target.click(timeout=3000, force=True)
+                        print(f"  🎯 已点击 Turnstile 复选框（{sel}）")
+                        clicked = True
+                        break
+                except Exception:
+                    pass
+
+            # 2b) 否则轮换点击 iframe 内复选框常见坐标（每次只点一个位置，降低重复点击干扰）
+            if not clicked:
+                try:
+                    body = frame.locator("body")
+                    if body.count() > 0:
+                        idx = click_attempt.get(key, 0)
+                        pos = click_positions[idx % len(click_positions)]
+                        click_attempt[key] = idx + 1
+                        print(f"  🎯 点击 Turnstile 组件区域 {pos}，等待验证…")
+                        clicked_box = False
+                        try:
+                            body_box = body.bounding_box()
+                            if body_box and body_box["width"] > 0 and body_box["height"] > 0:
+                                vw, vh = _viewport_size(page)
+                                cx = body_box["x"] + pos["x"]
+                                cy = body_box["y"] + pos["y"]
+                                if 0 <= cx <= vw and 0 <= cy <= vh:
+                                    human_click_point(page, cx, cy)
+                                    clicked_box = True
+                        except Exception:
+                            clicked_box = False
+                        if not clicked_box:
+                            try:
+                                body.click(position=pos, timeout=2000)
+                            except Exception:
+                                pass
+                        time.sleep(0.3)
+                except Exception as e:
+                    print(f"  ℹ️ Turnstile 点击尝试失败: {e}")
+            last_click[key] = time.time()
+
+        # 3) 每 5 秒打印一次诊断信息，便于排查 Cloudflare 状态
+        if time.time() - last_debug >= 5:
+            last_debug = time.time()
+            info = []
+            for f in cf_frames:
+                try:
+                    txt = ""
+                    try:
+                        txt = (f.locator("body").inner_text(timeout=800) or "")[:80]
+                    except Exception:
+                        pass
+                    info.append(
+                        {
+                            "name": getattr(f, "name", ""),
+                            "title": f.title() if hasattr(f, "title") else "",
+                            "text": txt,
+                        }
+                    )
+                except Exception:
+                    pass
+            token_len = len(get_turnstile_token(page, scope))
+            inputs_len = len(_turnstile_inputs(page, scope))
+            print(
+                f"  ℹ️ Turnstile 状态（{label}）: frames={len(cf_frames)} "
+                f"inputs={inputs_len} token_len={token_len} widget_ids={widget_ids[:2]} {info}"
+            )
 
         time.sleep(1)
 
-    print("  ⚠️ Turnstile 验证超时或未生成 Token")
+    print(f"  ⚠️ Turnstile 验证超时或未生成 Token（{label}）")
+    try:
+        token_cnt = len(_turnstile_inputs(page, scope))
+        iframe_cnt = page.locator('iframe[src*="challenges.cloudflare.com"]').count()
+        print(f"  🔎 诊断: token输入框={token_cnt}, challenge iframe={iframe_cnt}")
+    except Exception as e:
+        print(f"  🔎 诊断失败: {e}")
     return False
 
 
@@ -611,6 +1040,23 @@ def locate_and_click_renew(page) -> tuple[bool, str, str]:
         visual_click_locator(page, renew_target)
         time.sleep(2.0)
         shot(page, "05_renew_modal_opened")
+
+        # 1.5 续期弹窗内通常还有第二个 Turnstile：必须在点击确认前完成，
+        #     否则服务端只会返回 “Please complete the captcha to continue”。
+        try:
+            page.locator("#renew-modal").first.wait_for(state="visible", timeout=8000)
+            modal_visible = True
+        except Exception:
+            modal_visible = False
+            print("  ⚠️ 未等到续期弹窗出现（#renew-modal）")
+        if modal_visible and turnstile_present(page, "#renew-modal"):
+            print("🛡️ 续期弹窗内检测到 Turnstile，先完成人机验证再提交…")
+            if not ensure_turnstile_passed(page, timeout=TURNSTILE_TIMEOUT, scope="#renew-modal"):
+                shot(page, "05_renew_turnstile_failed")
+                return False, "⚠️ 续期弹窗 Turnstile 验证未通过", ""
+            shot(page, "05_renew_turnstile_ok")
+        else:
+            print("  ℹ️ 续期弹窗内未发现 Turnstile，直接提交确认")
 
         # 2. 点击 Modal 弹窗内的提交确认按钮
         print("🔍 寻找 #renew-modal 内部确认提交按钮...")
@@ -1163,30 +1609,166 @@ def _start_watchdog() -> threading.Timer:
     return t
 
 
+# ==================== 登录流程 ====================
+def login_form_error(page) -> str:
+    """读取登录页上可见的错误提示（仅在仍停留在登录页时调用）。"""
+    try:
+        return page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('.alert, .invalid-feedback, [role="alert"]'));
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    if (!r || r.width <= 0 || r.height <= 0 ||
+                        cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+                    const t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (t) return t;
+                }
+                return '';
+            }"""
+        ) or ""
+    except Exception:
+        return ""
+
+
+def login(page) -> tuple:
+    """
+    打开登录页 -> 输入邮箱/密码 -> 通过 Turnstile -> 登录。
+
+    参考 bothosting-camoufox：Turnstile 组件报错 / Feedback frame / 超时，
+    或提交后仍停留在登录页时，清 Cookie、刷新登录页重新获取挑战，最多 LOGIN_MAX_ATTEMPTS 次。
+    返回 (是否成功, 错误信息)。
+    """
+    last_err = ""
+    for attempt in range(1, LOGIN_MAX_ATTEMPTS + 1):
+        suffix = f"_attempt{attempt}" if attempt > 1 else ""
+        print(f"🌐 打开登录页（第 {attempt}/{LOGIN_MAX_ATTEMPTS} 次）: {TARGET_URL}")
+
+        # 清掉上一轮失败可能遗留的 cookie / Turnstile 状态，拿到全新挑战
+        try:
+            page.context.clear_cookies()
+        except Exception:
+            pass
+
+        try:
+            page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            last_err = f"打开登录页失败: {e}"
+            print(f"⚠️ {last_err}")
+            page.wait_for_timeout(2000)
+            continue
+        page.wait_for_timeout(2000)
+
+        try:
+            page.locator("#email").first.wait_for(state="visible", timeout=20000)
+        except Exception:
+            last_err = "登录页未能加载出邮箱输入框（可能被 Cloudflare 拦截）"
+            print(f"⚠️ {last_err}，刷新登录页重试…")
+            shot(page, f"01_login_page_failed{suffix}")
+            page.wait_for_timeout(1500)
+            continue
+        shot(page, f"01_login_page{suffix}")
+
+        # 填写账号密码（人类化输入：点击聚焦 + 逐字输入，不用 fill 瞬时赋值）
+        email_input = page.locator("#email").first
+        human_type_locator(page, email_input, ACCOUNT_USER)
+        human_pause(page, 250, 700)
+
+        password_input = page.locator("#password").first
+        human_type_locator(page, password_input, ACCOUNT_PASS)
+        human_pause(page, 250, 700)
+
+        # 登录页 Turnstile：交给 ensure_turnstile_passed 定位真实复选框后走 humanize 点击
+        if not ensure_turnstile_passed(page, timeout=TURNSTILE_TIMEOUT, scope="#login-form"):
+            last_err = "Cloudflare Turnstile 验证未通过"
+            shot(page, f"02_turnstile_failed{suffix}")
+            print(f"⚠️ {last_err}，清 Cookie 后重试（{attempt}/{LOGIN_MAX_ATTEMPTS}）…")
+            page.wait_for_timeout(1500)
+            continue
+        shot(page, f"02_turnstile_ok{suffix}")
+
+        submit_btn = page.locator(
+            '#login-form button[type="submit"], #login-form input[type="submit"], '
+            'button:has-text("Login"), button:has-text("Log in")'
+        ).first
+        if submit_btn.is_visible(timeout=3000):
+            visual_click_locator(page, submit_btn)
+        else:
+            password_input.press("Enter")
+
+        # 等待离开登录页；若页面给出明确错误提示则提前结束本轮，避免空等 45s
+        deadline = time.time() + 45
+        last_err = ""
+        while time.time() < deadline:
+            try:
+                if "login" not in page.url.lower():
+                    break
+                err = login_form_error(page)
+                if err:
+                    last_err = err
+                    break
+            except Exception:
+                pass
+            page.wait_for_timeout(700)
+
+        if "login" not in page.url.lower():
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except Exception:
+                pass
+            page.wait_for_timeout(2500)
+            print(f"✅ 登录成功，当前页面: {page.url}")
+            return True, ""
+
+        shot(page, f"03_login_failed{suffix}")
+        if not last_err:
+            last_err = "提交后仍停留在登录页（Turnstile 可能未被服务端接受）"
+        print(f"⚠️ 登录未成功（{last_err}），重试（{attempt + 1}/{LOGIN_MAX_ATTEMPTS}）…")
+        page.wait_for_timeout(1500)
+
+    return False, last_err or "登录失败"
+
+
 # ==================== 主流程 ====================
 def main():
     beijing_now = get_beijing_time_str()
 
-    # 解析 Camoufox 的 headless 取值
-    #   "false" -> False（真 headed）；其余（"true"/"virtual" 等）传给 Camoufox
-    if CAMOUFOX_HEADLESS.lower() == "false":
+    if Camoufox is None:
+        msg = ("❌ 未安装 Camoucat / Camoufox，请先执行 "
+               "`pip install -r requirements.txt`")
+        print(msg)
+        send_wechat(f"{msg}\n⏰ 北京时间：{beijing_now}")
+        sys.exit(2)
+
+    # 解析 headless 取值：
+    #   "false"/"0"/"no" -> False（有显示器时可见）；"true"/"1"/"yes" -> True
+    #   "virtual"/"virtual-gpu" 仍原样传给 Camoucat（已弃用，仅兼容旧配置）
+    _headless_raw = CAMOUFOX_HEADLESS.strip().lower()
+    if _headless_raw in ("false", "0", "no", "off"):
         headless_opt: object = False
-    elif CAMOUFOX_HEADLESS.lower() == "true":
+    elif _headless_raw in ("true", "1", "yes", "on", "headless"):
         headless_opt = True
     else:
         headless_opt = CAMOUFOX_HEADLESS  # 例如 "virtual" / "virtual-gpu"
 
     launch_kwargs = {
         "headless": headless_opt,
-        "humanize": True,
-        "os": CAMOUFOX_OS,          # 伪装 OS 指纹（Turnstile 通过率最高 = windows）
+        "humanize": CAMOUFOX_HUMANIZE,
+        # 身份与宿主 OS 一致（Actions runner 即 linux）。跨 OS 会触发 canvas 随机化，
+        # 读起来像 LibreWolf；bothosting-camoufox 实测宿主 OS + headless=true 最稳。
+        "os": CAMOUFOX_OS,
         "locale": CAMOUFOX_LOCALE,  # 中文环境：navigator.language + Intl API
-        "geoip": bool(PROXY_SERVER), # 有代理时按时区/locale 与出口 IP 对齐，避免指纹-IP 不一致
-        # 伪装另一 OS/GPU 时，canvas 读回随机数据（防指纹泄漏，与 LibreWolf/Tor 同机制）；
-        # 显式传 True 消除 LeakWarning，并加 i_know_what_im_doing 让 Camoufox 不再告警
-        "canvas_noise": True,
+        "geoip": bool(PROXY_SERVER) and CAMOUFOX_GEOIP,
+        # 关闭 COOP，允许点击 Turnstile 跨域 iframe 里的复选框
+        "disable_coop": CAMOUFOX_DISABLE_COOP,
+        # 允许 page.evaluate("mw:...") 在页面世界读取 window.turnstile
+        "main_world_eval": CAMOUFOX_MAIN_WORLD_EVAL,
         "i_know_what_im_doing": True,
     }
+    # 默认不传 canvas_noise：宿主 OS 身份下保持 stock Firefox 最自然。
+    # 仅在用户显式要求时传入（跨 OS 时 Camoucat 自己会开启）。
+    if CAMOUFOX_CANVAS_NOISE is not None:
+        launch_kwargs["canvas_noise"] = CAMOUFOX_CANVAS_NOISE
     # 把浏览器 **UI 语言**（菜单/右键/内置提示，即 input.validationMessage、
     # 下载面板等 Gecko 自带文案）也锁成中文。
     #
@@ -1209,75 +1791,33 @@ def main():
 
     page = None
     try:
-        print(f"🚀 启动 Camoufox (headless={headless_opt}, os={CAMOUFOX_OS})...")
+        print(f"🚀 启动 Camoucat / Camoufox (headless={headless_opt}, os={CAMOUFOX_OS}, humanize={CAMOUFOX_HUMANIZE})...")
         print(f"🀄 浏览器语言已锁定: {CAMOUFOX_LOCALE}"
               f"（navigator.language / Intl / Accept-Language / UI 语言）")
-        # Camoufox 是上下文管理器：进入时启动浏览器，退出时自动关闭
+        # Camoucat / Camoufox 是上下文管理器：进入时启动浏览器，退出时自动关闭
         with Camoufox(**launch_kwargs) as browser:
-            context, video_ok = create_context(
-                browser,
-                {
-                    "viewport": {"width": 1920, "height": 1080},
-                    "locale": CAMOUFOX_LOCALE,
-                    "extra_http_headers": {
-                        "Accept-Language": f"{CAMOUFOX_LOCALE},"
-                                            f"{CAMOUFOX_LOCALE.split('-')[0]};q=0.9"
-                    },
-                },
-                video_ok,
-            )
+            # 不要显式传 viewport：Camoucat 默认 no_viewport=True，页面直接使用与身份
+            # 一致的窗口/屏幕尺寸。硬设 viewport 会改窗口大小，和伪造的 screen/window
+            # 对不上，Turnstile 可能因此判为异常环境（参考 bothosting-camoufox）。
+            # locale / Accept-Language 也由 launch 的 locale + firefox_user_prefs 统一决定。
+            context, video_ok = create_context(browser, {}, video_ok)
 
             # 全局注册 Canvas 点击高亮特效
             context.add_init_script(INIT_CANVAS_RIPPLE_JS)
 
             page = context.new_page()
 
-            # ---------------- 1. 打开并登录 ----------------
-            print(f"🌐 打开登录页: {TARGET_URL}")
-            page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60000)
-            page.wait_for_timeout(3000)
-            shot(page, "01_login_page")
-
-            # 填写账号密码
-            email_input = page.locator("#email")
-            email_input.wait_for(state="visible", timeout=10000)
-            visual_click_locator(page, email_input)
-            email_input.fill(ACCOUNT_USER)
-            time.sleep(0.3)
-
-            password_input = page.locator("#password")
-            visual_click_locator(page, password_input)
-            password_input.fill(ACCOUNT_PASS)
-            time.sleep(0.5)
-
-            # Tab + Space 快捷勾选 Turnstile
-            print("⌨️ 尝试 Tab + Space 聚焦并勾选 Turnstile...")
-            password_input.press("Tab")
-            time.sleep(0.3)
-            page.keyboard.press("Tab")
-            time.sleep(0.3)
-            page.keyboard.press("Space")
-            time.sleep(3.0)
-
-            turnstile_ok = ensure_turnstile_passed(page, timeout=35)
-            shot(page, "02_turnstile_check")
-
-            if not turnstile_ok:
-                send_wechat(f"❌ Katabump 登录失败\n\nCloudflare 验证未通过。\n⏰ 北京时间：{beijing_now}")
-                return
-
-            submit_btn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Login"), button:has-text("Log in")').first
-            if submit_btn.is_visible(timeout=3000):
-                visual_click_locator(page, submit_btn)
-            else:
-                password_input.press("Enter")
-
-            page.wait_for_timeout(4000)
+            # ---------------- 1. 打开并登录（Turnstile 失败自动清 Cookie 重试） ----------------
+            login_ok, login_err = login(page)
+            if not login_ok:
+                shot(page, "03_login_failed")
+                send_wechat(
+                    f"❌ Katabump 登录失败\n\n{login_err}\n"
+                    f"⏰ 北京时间：{beijing_now}"
+                )
+                # 失败必须让工作流变红：之前直接 return → 退出码 0，绿勾掩盖了没续期
+                sys.exit(1)
             shot(page, "03_after_login")
-
-            if "login" in page.url:
-                send_wechat(f"❌ Katabump 登录失败\n\n未能跳转 Dashboard。\n⏰ 北京时间：{beijing_now}")
-                return
 
             # ---------------- 2. 按浏览器语言查找并点击 See / 查看 进入详情页 ----------------
             # 登录成功后先探测浏览器实际语言：
@@ -1299,7 +1839,7 @@ def main():
                     f"当前页面: {page.url}\n"
                     f"⏰ 北京时间：{beijing_now}"
                 )
-                return
+                sys.exit(1)
 
             print(f"  👆 点击按钮『{see_text}』进入详情页（浏览器语言 {ui_lang_desc}）")
             visual_click_locator(page, see_btn)
@@ -1313,7 +1853,6 @@ def main():
 
             if renew_clicked:
                 time.sleep(2.0)
-                ensure_turnstile_passed(page, timeout=20)
                 page.wait_for_timeout(3000)
                 shot(page, "06_after_renew_result")
 
@@ -1341,6 +1880,10 @@ def main():
                 print(f"⚠️ 保存抓取结果失败: {e}")
 
             send_wechat(wechat_msg)
+            if not renew_clicked:
+                # 没点到 Renew 属于异常（不是「未到续期时间」），同样不能让工作流绿勾掩盖
+                print(f"❌ 未触发续期请求：{renew_status}")
+                sys.exit(1)
             print("✅ 监控全流程顺利完成！")
 
             # 视频在 context 关闭时生成，等待录制收尾
