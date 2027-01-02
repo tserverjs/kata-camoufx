@@ -357,16 +357,30 @@ def visual_click_locator(page, locator) -> bool:
 
 def human_type_locator(page, locator, text: str) -> bool:
     """
-    人类化输入：先点击聚焦，再逐字 press_sequentially。
+    人类化输入：点击聚焦 -> 全选清空 -> 逐字 press_sequentially -> 校验结果。
     humanize=True 时键盘通道也由 Myuri 接管（随机节奏与按键时长）；
-    没有 humanize 时退化为逐字输入（delay 随机）。
+    清空很重要：登录失败重试时 Firefox 可能保留上次表单值，不清空会追加成错误账号。
     """
     try:
         locator.click(timeout=15000)
         human_pause(page, 150, 500)
+        mod = "Meta" if sys.platform == "darwin" else "Control"
+        try:
+            page.keyboard.press(f"{mod}+A")
+            human_pause(page, 40, 100)
+            page.keyboard.press("Backspace")
+        except Exception:
+            pass
+        human_pause(page, 120, 280)
         if text:
             locator.press_sequentially(text, delay=random.randint(45, 110))
         human_pause(page, 200, 600)
+        try:
+            if locator.input_value() != text:
+                print("  ⚠️ 人类化输入结果不一致，使用 fill 兜底")
+                locator.fill(text)
+        except Exception:
+            pass
         return True
     except Exception as e:
         print(f"  ⚠️ 人类化输入异常，降级 fill: {e}")
